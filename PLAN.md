@@ -232,8 +232,20 @@ The trainings below that are checked come from a branch, not from this milestone
           100 % of falls (`scripts/eval_keys.py`, `eval_survival.py`); its numpy export
           drives the simulated hand at 33.2 mm/s
     - [ ] Turns, backwards and sideways: about the clip's own reach (turns 2-7 deg/s of
-          18.5); larger turns in the clip (gait_smooth2, Gait-v5, Student-v5) running
-    - [ ] On the real hand: brik_keys_student_v3 on the panel, shadow then live
+          18.5). Larger turns in the clip (gait_smooth2, Gait-v5) doubled the teacher's
+          turn; its student (Student-v5, model_2997, released as `brik_keyboard_v1`)
+          turns +5.3 / -4.1 deg/s, goes back -6.5 mm/s, forward 31.2 mm/s, gets up from
+          100 % of falls, still down after 0.5/0.75/1.0 m/s kicks 0/12/25 %
+          (`scripts/eval_keys.py`, `eval_survival.py`)
+    - [x] Its numpy export through the real loop on fake motors and IMU
+          (`real/wl play stand_up steer lie_down --policy brik_keyboard_v1 --fake`:
+          torque off OK, no lost ticks)
+    - [ ] On the real hand: `brik_keyboard_v1` on the panel, shadow then live
+  - [ ] SuperMimic for the hand (Liao et al., CoRL 2026, arXiv:2610.28480): one
+        differentiable world model fit from simulator transitions, the policy trained by
+        backpropagation through short imagined rollouts with a critic; compare with
+        `brik_keyboard_v1` on `scripts/eval_keys.py` and `eval_survival.py`, and fill the
+        second slide of `presentation.html`
   - [ ] A velocity-command student: distill v1 (teacher, given the planner's
         reference for a commanded velocity) into a policy that sees only the command,
         encoders and IMU, then fine-tune it with PPO on velocity tracking

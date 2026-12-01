@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Walking Leap Architecture</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Source+Serif+4:ital,wght@0,400;0,500;0,600;1,400;1,500&family=Source+Code+Pro:wght@500&display=swap" rel="stylesheet">
+<style>
+  /* Slides are drawn on a fixed 1600x900 stage and scaled to the window.
+     Keys: right/left arrows, space, PageUp/PageDown, Home/End; F for full screen.
+     Print (Ctrl+P) gives one 16:9 page a slide (videos show their first frame).
+     The videos are MuJoCo renders: scripts/render_slide_media.py. */
+  :root {
+    --ink: #1d222b;
+    --line: #3a404c;
+    --muted: #6a7180;
+    --rule: #d3d7de;
+    --backdrop: #2a2c31;
+    --panel: #fbfbfc;
+    --teacher: #f3e4d0;      /* RL teachers: warm */
+    --teacher-edge: #9a7a55;
+    --student: #d9e6f2;      /* student: cool */
+    --student-edge: #3f6a92;
+    --neutral: #eef0f3;
+    --accent: #3f6a92;
+    --sans: "Source Sans 3", "Helvetica Neue", Arial, sans-serif;
+    --serif: "Source Serif 4", Georgia, serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body { background: var(--backdrop); color: var(--ink); font-family: var(--sans); overflow: hidden; }
+  .deck { position: fixed; inset: 0; }
+  .slide {
+    position: absolute; left: 50%; top: 50%;
+    width: 1600px; height: 900px; background: #fff;
+    transform-origin: 0 0; display: none; overflow: hidden;
+    box-shadow: 0 10px 40px rgba(0, 0, 0, 0.35);
+  }
+  .slide.active { display: block; }
+
+  h1.title {
+    position: absolute; left: 0; right: 0; top: 26px;
+    text-align: center; font-family: var(--serif); font-size: 42px; font-weight: 600;
+  }
+  .title-rule { position: absolute; left: 18px; right: 18px; top: 88px; height: 1px; background: var(--rule); }
+
+  /* math: serif italic, as in a paper */
+  .m { font-family: var(--serif); font-style: italic; font-weight: 400; }
+  .m sub, .m sup { font-size: 0.7em; }
+  sub.r { font-family: var(--serif); font-style: normal; font-weight: 400; font-size: 0.7em; }
+  .ss { display: inline-flex; flex-direction: column; vertical-align: 0.38em; line-height: 0.95;
+        font-family: var(--serif); font-style: italic; font-size: 0.7em; }
+  code { font-family: "Source Code Pro", monospace; font-size: 0.9em; }
+
+  /* The three stages */
+  .panel {
+    position: absolute; top: 102px; height: 784px;
+    border: 1px solid var(--rule); border-radius: 6px; background: var(--panel);
+  }
+  .panel > header {
+    height: 50px; padding: 0 16px; display: flex; align-items: center; gap: 10px;
+    font-size: 23px; font-weight: 600; border-bottom: 1px solid var(--rule);
+  }
+  .panel > header .n {
+    width: 26px; height: 26px; border-radius: 50%; background: var(--ink); color: #fff;
+    display: inline-flex; align-items: center; justify-content: center; font-size: 15px; font-weight: 700;
+  }
+  .panel > header .sub { font-weight: 400; color: var(--muted); }
+  .p1 { left: 18px; width: 562px; }
+  .p2 { left: 610px; width: 606px; }
+  .p3 { left: 1246px; width: 336px; }
+
+  .box {
+    position: absolute; z-index: 2;
+    border: 1.3px solid var(--line); border-radius: 4px; background: #fff;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; font-size: 16px; line-height: 1.25; color: var(--ink); padding: 4px 8px;
+  }
+  .box b { font-weight: 600; font-size: 18px; }
+  .box small { font-size: 15px; color: var(--muted); }
+  .teacher { background: var(--teacher); border-color: var(--teacher-edge); }
+  .neutral { background: var(--neutral); }
+
+  /* (1) scripted gait planner: one MuJoCo clip a key */
+  .planner {
+    position: absolute; z-index: 2; left: 34px; top: 168px; width: 530px; height: 312px;
+    border: 1.3px solid var(--line); border-radius: 4px; overflow: hidden; background: #fff;
+  }
+  .planner > header {
+    height: 36px; line-height: 35px; text-align: center; background: var(--neutral);
+    font-size: 18px; font-weight: 600; border-bottom: 1px solid var(--line);
+  }
+  .planner > header .sub { font-weight: 400; color: var(--muted); }
+  .clips { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding: 10px 10px 8px; }
+  .clips figure { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+  .clips video { width: 154px; height: 96px; border: 1px solid var(--line); background: #ccc; display: block; }
+  .clips figcaption { font-size: 16px; line-height: 1; }
+
+  .sim { position: absolute; z-index: 2; width: 240px; height: 240px; border: 1px solid var(--line); background: #333; object-fit: cover; }
+  .note { position: absolute; z-index: 2; text-align: center; font-size: 14px; font-style: italic; color: var(--muted); line-height: 1.3; }
+  .label { position: absolute; z-index: 2; font-size: 16px; color: var(--ink); white-space: nowrap; }
+  .label.muted { color: var(--muted); }
+
+  /* (2) student */
+  .input {
+    position: absolute; z-index: 2; left: 630px; width: 160px;
+    border: 1.3px solid var(--line); border-radius: 4px; background: #fff;
+    display: flex; align-items: center; justify-content: center; gap: 9px;
+    font-size: 16px; line-height: 1.15; text-align: left;
+  }
+  .input .what small { display: block; color: var(--muted); font-size: 14px; }
+  .keys { flex-direction: column; gap: 3px; text-align: center; }
+  .keyrow { display: flex; gap: 3px; justify-content: center; }
+  .key {
+    width: 25px; height: 25px; border: 1px solid var(--line); border-radius: 3px; background: #f4f5f7;
+    display: flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 600;
+  }
+  .student {
+    position: absolute; z-index: 2; left: 846px; top: 560px; width: 214px; height: 258px;
+    border: 1.3px solid var(--student-edge); border-radius: 4px; background: var(--student);
+    display: flex; flex-direction: column; align-items: center; justify-content: space-between; padding: 10px 10px 12px;
+  }
+  .student h3 { font-size: 21px; font-weight: 600; }
+  .student .dims { font-size: 14px; color: var(--muted); margin-top: -8px; white-space: nowrap; }
+  .tag { border: 1px solid var(--line); border-radius: 3px; background: #fff; font-size: 13.5px; padding: 1px 7px; white-space: nowrap; }
+  .acts {
+    position: absolute; z-index: 3; left: 640px; top: 862px; width: 210px; height: 30px;
+    border: 1.3px solid var(--line); border-radius: 4px; background: #fff;
+    display: flex; align-items: center; justify-content: center; font-size: 15px;
+  }
+
+  /* (3) real hand */
+  .hand { position: absolute; z-index: 2; left: 1262px; top: 498px; width: 304px; height: 282px; border: 1px solid var(--line); background: #7a6248; object-fit: cover; }
+
+  svg.wires { position: absolute; left: 0; top: 0; z-index: 1; pointer-events: none; }
+  svg.over { z-index: 3; }
+  .wire { fill: none; stroke: var(--line); stroke-width: 1.6; stroke-linejoin: round; }
+  .dashed { stroke-dasharray: 6 4; }
+
+  .hud { position: fixed; right: 16px; bottom: 12px; z-index: 10; display: flex; align-items: center; gap: 8px; font: 500 14px/1 var(--sans); color: #c9cbd6; }
+  .hud button { width: 32px; height: 32px; border-radius: 6px; border: 1px solid #4a4c58; background: #33353c; color: #e6e7ee; font-size: 16px; cursor: pointer; }
+  .hud button:hover { background: #3d3f47; }
+  :fullscreen .hud { display: none; }
+
+  @page { size: 1600px 900px; margin: 0; }
+  @media print {
+    html, body { height: auto; overflow: visible; background: #fff; }
+    .deck { position: static; }
+    .hud { display: none; }
+    .slide { display: block !important; position: relative; left: 0; top: 0; transform: none !important; box-shadow: none; break-after: page; }
+  }
+</style>
+</head>
+<body>
+<main class="deck">
+
+  <!-- ===================== Slide 1: the current architecture ===================== -->
+  <section class="slide" aria-label="Keyboard walking policy for a robot hand">
+    <h1 class="title">Keyboard walking policy for a robot hand</h1>
+    <div class="title-rule"></div>
+
+    <div class="panel p1"><header><span class="n">1</span>RL teachers <span class="sub">in simulation</span></header></div>
+    <div class="panel p2"><header><span class="n">2</span>Student <span class="sub">distillation (DAgger)</span></header></div>
+    <div class="panel p3"><header><span class="n">3</span>Real hand</header></div>
+
+    <svg class="wires" width="1600" height="900" viewBox="0 0 1600 900" aria-hidden="true">
+      <defs>
+        <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+          <path d="M0 1 L10 5 L0 9 Z" fill="#3a404c"/>
+        </marker>
+      </defs>
+      <!-- stage to stage -->
+      <path class="wire" d="M585 480 L597 492 L585 504" stroke-width="2"/>
+      <path class="wire" d="M1221 480 L1233 492 L1221 504" stroke-width="2"/>
+      <!-- (1) planner -> walking teacher only: the get-up teacher has no clip -->
+      <path class="wire" d="M162 480 V498" marker-end="url(#ah)"/>
+      <!-- (2) which teacher labels the state -->
+      <path d="M851 214 L913 184 L975 214 L913 244 Z" fill="#fff" stroke="#3a404c" stroke-width="1.3" stroke-linejoin="round"/>
+      <path class="wire" d="M851 214 H733 V276" marker-end="url(#ah)"/>
+      <path class="wire" d="M975 214 H1093 V276" marker-end="url(#ah)"/>
+      <!-- teacher action a*_t -> loss -->
+      <path class="wire dashed" d="M733 360 V392 H1093 V360"/>
+      <path class="wire dashed" d="M913 392 V444" marker-end="url(#ah)"/>
+      <circle cx="913" cy="466" r="20" fill="#fff" stroke="#3a404c" stroke-width="1.3"/>
+      <!-- student action a_t -> loss; gradient back to the student -->
+      <path class="wire" d="M1145 634 V466 H935" marker-end="url(#ah)"/>
+      <path class="wire dashed" d="M913 486 V558" marker-end="url(#ah)"/>
+      <!-- inputs -> student -->
+      <path class="wire" d="M790 572 H844" marker-end="url(#ah)"/>
+      <path class="wire" d="M790 667 H844" marker-end="url(#ah)"/>
+      <path class="wire" d="M790 733 H844" marker-end="url(#ah)"/>
+      <path class="wire" d="M790 803 H844" marker-end="url(#ah)"/>
+      <!-- student -> action -->
+      <path class="wire" d="M1060 690 H1086" marker-end="url(#ah)"/>
+      <!-- the student acts in simulation: back to the simulated hands -->
+      <path class="wire" d="M953 818 C953 866 930 877 884 877 H340 C312 877 299 868 299 848" marker-end="url(#ah)"/>
+      <text x="913" y="220" text-anchor="middle" font-family="Source Sans 3, Arial, sans-serif" font-size="17" fill="#1d222b">fallen?</text>
+      <text x="913" y="473" text-anchor="middle" font-family="Source Serif 4, Georgia, serif" font-style="italic" font-size="21" fill="#1d222b">ℒ</text>
+    </svg>
+
+    <!-- 1. RL teachers -->
+    <div class="planner">
+      <header>Scripted gait planner <span class="sub">· one reference clip a key</span></header>
+      <div class="clips">
+        <figure><video src="docs/media/slides/clip_forward.mp4" autoplay muted loop playsinline></video><figcaption>forward</figcaption></figure>
+        <figure><video src="docs/media/slides/clip_back.mp4" autoplay muted loop playsinline></video><figcaption>back</figcaption></figure>
+        <figure><video src="docs/media/slides/clip_left.mp4" autoplay muted loop playsinline></video><figcaption>left</figcaption></figure>
+        <figure><video src="docs/media/slides/clip_right.mp4" autoplay muted loop playsinline></video><figcaption>right</figcaption></figure>
+        <figure><video src="docs/media/slides/clip_turn_left.mp4" autoplay muted loop playsinline></video><figcaption>turn left</figcaption></figure>
+        <figure><video src="docs/media/slides/clip_turn_right.mp4" autoplay muted loop playsinline></video><figcaption>turn right</figcaption></figure>
+      </div>
+    </div>
+    <div class="box teacher" style="left:34px; top:500px; width:256px; height:62px;"><b>Walking teacher <span class="m">π</span><sub class="r">walk</sub></b><small>PPO · tracks the clips</small></div>
+    <div class="box teacher" style="left:308px; top:500px; width:256px; height:62px;"><b>Get-up teacher <span class="m">π</span><sub class="r">up</sub></b><small>PPO · starts fallen</small></div>
+    <video class="sim" style="left:42px; top:574px;" src="docs/media/slides/teacher_walk.mp4" autoplay muted loop playsinline aria-label="The walking teacher tracking the clips, four simulated hands"></video>
+    <video class="sim" style="left:316px; top:574px;" src="docs/media/slides/teacher_getup.mp4" autoplay muted loop playsinline aria-label="The get-up teacher, four simulated hands starting fallen"></video>
+    <div class="note" style="left:34px; top:820px; width:530px;">MuJoCo rollouts, 4 hands each</div>
+
+    <!-- 2. Student -->
+    <div class="label muted" style="left:818px; top:190px;">yes</div>
+    <div class="label muted" style="left:984px; top:190px;">no</div>
+    <div class="box teacher" style="left:640px; top:278px; width:186px; height:82px;"><b>Get-up teacher</b><span><span class="m">π</span><sub class="r">up</sub></span></div>
+    <div class="box teacher" style="left:1000px; top:278px; width:186px; height:82px;"><b>Walking teacher</b><span><span class="m">π</span><sub class="r">walk</sub></span></div>
+    <div class="label" style="left:924px; top:398px;">label <span class="m">a</span><span class="ss"><span>*</span><span>t</span></span></div>
+    <div class="label" style="left:630px; top:440px; width:254px; text-align:right; line-height:1.2;">Huber loss on <span class="m">e</span> = <span class="m">a</span><sub class="m">t</sub> − <span class="m">a</span><span class="ss"><span>*</span><span>t</span></span><br><span style="font-size:13.5px; color:var(--muted);">quadratic for |<span class="m">e</span>| ≤ 1, linear beyond:<br>outlier actions do not dominate</span></div>
+    <div class="label" style="left:1152px; top:500px;"><span class="m">a</span><sub class="m">t</sub></div>
+    <div class="label muted" style="left:922px; top:510px;"><span class="m">∇</span><sub class="m">θ</sub></div>
+
+    <div class="input keys" style="top:514px; height:116px;">
+      <span>command <span class="m">c</span><sub class="m">t</sub></span>
+      <div class="keyrow"><span class="key">W</span></div>
+      <div class="keyrow"><span class="key">A</span><span class="key">S</span><span class="key">D</span></div>
+      <div class="keyrow"><span class="key">Q</span><span class="key">E</span></div>
+    </div>
+    <div class="input" style="top:640px; height:54px;">
+      <svg width="26" height="26" viewBox="0 0 36 36" aria-hidden="true">
+        <circle cx="18" cy="18" r="15" fill="#fff" stroke="#3a404c" stroke-width="2"/>
+        <path d="M18 8 V18 L25 22" fill="none" stroke="#3a404c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span class="what">gait clock<small>sin, cos <span class="m">φ</span><sub class="m">t</sub></small></span>
+    </div>
+    <div class="input" style="top:706px; height:54px;">
+      <svg width="26" height="26" viewBox="0 0 36 36" aria-hidden="true">
+        <rect x="9" y="9" width="18" height="18" rx="2" fill="#fff" stroke="#3a404c" stroke-width="2"/>
+        <path d="M13 9V4 M18 9V4 M23 9V4 M13 27v5 M18 27v5 M23 27v5 M9 13H4 M9 18H4 M9 23H4 M27 13h5 M27 18h5 M27 23h5" stroke="#3a404c" stroke-width="1.8" stroke-linecap="round"/>
+      </svg>
+      <span class="what">IMU<small><span class="m">ω</span>, gravity</small></span>
+    </div>
+    <div class="input" style="top:772px; height:62px;">
+      <svg width="26" height="26" viewBox="0 0 36 36" aria-hidden="true">
+        <path d="M10 26 L26 10" stroke="#3a404c" stroke-width="2"/>
+        <circle cx="9" cy="27" r="5.5" fill="#fff" stroke="#3a404c" stroke-width="2"/>
+        <circle cx="27" cy="9" r="5.5" fill="#fff" stroke="#3a404c" stroke-width="2"/>
+      </svg>
+      <span class="what">joints<small><span class="m">q</span>, <span class="m">q̇</span>, <span class="m">a</span><sub class="m">t−1</sub></small></span>
+    </div>
+    <div class="note" style="left:630px; top:838px; width:160px;">5-step history · 295 inputs</div>
+
+    <div class="student">
+      <h3>Student <span class="m">π</span><sub class="m">θ</sub></h3>
+      <div class="dims">MLP 256-128-64, ELU</div>
+      <svg width="150" height="100" viewBox="0 0 150 112" aria-hidden="true">
+        <g stroke="#8a93a3" stroke-width="1">
+          <path d="M20 28L75 16M20 28L75 44M20 28L75 72M20 28L75 98
+                   M20 56L75 16M20 56L75 44M20 56L75 72M20 56L75 98
+                   M20 84L75 16M20 84L75 44M20 84L75 72M20 84L75 98
+                   M75 16L130 40M75 44L130 40M75 72L130 40M75 98L130 40
+                   M75 16L130 74M75 44L130 74M75 72L130 74M75 98L130 74"/>
+        </g>
+        <g fill="#fff" stroke="#3a404c" stroke-width="1.5">
+          <circle cx="20" cy="28" r="9"/><circle cx="20" cy="56" r="9"/><circle cx="20" cy="84" r="9"/>
+          <circle cx="75" cy="16" r="9"/><circle cx="75" cy="44" r="9"/><circle cx="75" cy="72" r="9"/><circle cx="75" cy="98" r="9"/>
+          <circle cx="130" cy="40" r="9"/><circle cx="130" cy="74" r="9"/>
+        </g>
+      </svg>
+      <span class="tag">only real-hand sensors</span>
+    </div>
+    <div class="box neutral" style="left:1088px; top:636px; width:114px; height:108px;"><span><span class="m">a</span><sub class="m">t</sub> ∈ ℝ<sup>16</sup></span><small>joint targets<br>50 Hz</small></div>
+    <div class="acts"><span><span class="m">π</span><sub class="m">θ</sub> acts in simulation</span></div>
+
+    <!-- 3. Real hand: the PC's keys set the command; the policy drives the motors -->
+    <svg class="wires over" width="1600" height="900" viewBox="0 0 1600 900" aria-hidden="true">
+      <!-- screen -->
+      <rect x="1296" y="170" width="236" height="150" rx="6" fill="#3a404c"/>
+      <rect x="1305" y="179" width="218" height="132" rx="2" fill="#f3f5f8"/>
+      <g font-family="Source Sans 3, Arial, sans-serif" font-size="14" font-weight="600" text-anchor="middle">
+        <text x="1414" y="198" font-size="12.5" font-weight="400" fill="#6a7180">control panel</text>
+        <rect x="1402" y="207" width="24" height="24" rx="3" fill="#3f6a92" stroke="#3a404c" stroke-width="1"/>
+        <text x="1414" y="224" fill="#fff">W</text>
+        <rect x="1372" y="237" width="24" height="24" rx="3" fill="#fff" stroke="#3a404c" stroke-width="1"/>
+        <text x="1384" y="254" fill="#1d222b">A</text>
+        <rect x="1402" y="237" width="24" height="24" rx="3" fill="#fff" stroke="#3a404c" stroke-width="1"/>
+        <text x="1414" y="254" fill="#1d222b">S</text>
+        <rect x="1432" y="237" width="24" height="24" rx="3" fill="#fff" stroke="#3a404c" stroke-width="1"/>
+        <text x="1444" y="254" fill="#1d222b">D</text>
+        <rect x="1387" y="267" width="24" height="24" rx="3" fill="#fff" stroke="#3a404c" stroke-width="1"/>
+        <text x="1399" y="284" fill="#1d222b">Q</text>
+        <rect x="1417" y="267" width="24" height="24" rx="3" fill="#fff" stroke="#3a404c" stroke-width="1"/>
+        <text x="1429" y="284" fill="#1d222b">E</text>
+      </g>
+      <!-- base -->
+      <path d="M1288 322 H1540 L1552 336 Q1552 341 1547 341 H1281 Q1276 341 1276 336 Z" fill="#dcdfe5" stroke="#3a404c" stroke-width="1.3" stroke-linejoin="round"/>
+      <!-- command -> policy -> motors -->
+      <path class="wire" d="M1414 343 V372" marker-end="url(#ah)"/>
+      <path class="wire" d="M1414 438 V494" marker-end="url(#ah)"/>
+    </svg>
+    <div class="label" style="left:1424px; top:346px;"><span class="m">c</span><sub class="m">t</sub></div>
+    <div class="box" style="left:1290px; top:374px; width:248px; height:62px; border-color:var(--student-edge); background:var(--student);"><b>Student <span class="m">π</span><sub class="m">θ</sub></b><small>runs on the PC · 50 Hz</small></div>
+    <div class="label" style="left:1424px; top:446px;"><span class="m">a</span><sub class="m">t</sub> <span style="color:var(--muted)">→ 16 motors</span></div>
+    <video class="hand" src="docs/media/slides/student_forward.mp4" autoplay muted loop playsinline aria-label="The student walking forward with W held, in MuJoCo"></video>
+    <div class="note" style="left:1262px; top:788px; width:304px;">W held, simulated in MuJoCo</div>
+  </section>
+
+  <!-- ===================== Slide 2: SuperMimic (to come) ===================== -->
+  <section class="slide" aria-label="SuperMimic for a robot hand">
+    <h1 class="title">SuperMimic for a robot hand</h1>
+    <div class="title-rule"></div>
+    <!-- The architecture goes here once SuperMimic is replicated for the hand. -->
+  </section>
+
+</main>
+
+<nav class="hud" aria-label="Slides">
+  <button type="button" id="prev" aria-label="Previous slide">&#8249;</button>
+  <span id="count">1 / 2</span>
+  <button type="button" id="next" aria-label="Next slide">&#8250;</button>
+</nav>
+
+<script>
+  const slides = [...document.querySelectorAll(".slide")];
+  let current = 0;
+
+  function fit() {
+    const s = Math.min(innerWidth / 1600, innerHeight / 900) * 0.96;
+    for (const el of slides) el.style.transform = `scale(${s}) translate(-50%, -50%)`;
+  }
+
+  function show(i) {
+    current = Math.max(0, Math.min(slides.length - 1, i));
+    slides.forEach((el, k) => {
+      el.classList.toggle("active", k === current);
+      for (const v of el.querySelectorAll("video")) {  // only the shown slide's videos play
+        if (k === current) v.play?.().catch(() => {});
+        else v.pause?.();
+      }
+    });
+    document.getElementById("count").textContent = `${current + 1} / ${slides.length}`;
+    history.replaceState(null, "", `#${current + 1}`);
+  }
+
+  addEventListener("keydown", (e) => {
+    if (["ArrowRight", "PageDown", " ", "Enter"].includes(e.key)) { e.preventDefault(); show(current + 1); }
+    else if (["ArrowLeft", "PageUp", "Backspace"].includes(e.key)) { e.preventDefault(); show(current - 1); }
+    else if (e.key === "Home") show(0);
+    else if (e.key === "End") show(slides.length - 1);
+    else if (e.key === "f" || e.key === "F") {
+      if (document.fullscreenElement) document.exitFullscreen();
+      else document.documentElement.requestFullscreen?.();
+    }
+  });
+  document.getElementById("prev").addEventListener("click", () => show(current - 1));
+  document.getElementById("next").addEventListener("click", () => show(current + 1));
+  addEventListener("resize", fit);
+
+  fit();
+  show((parseInt(location.hash.slice(1), 10) || 1) - 1);
+</script>
+</body>
+</html>

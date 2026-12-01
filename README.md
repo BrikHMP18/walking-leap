@@ -58,12 +58,22 @@ the real hand and what to train next).
   its clip does; Gait-v1 is no better and gets up from 3 % of falls (PLAN.md). The
   planner's targets also jumped faster than the real loop allows, now fixed
   (`gait.SMOOTH_IK`).
-- **A keyboard-velocity policy** ([docs/velocity_policy.md](docs/velocity_policy.md)):
-  teachers that track the smooth clip (Gait-v3/v5) and get up (Getup-v0), distilled into
-  a student that sees only the command, a gait clock, the IMU and the encoders. With a
-  key held in simulation, `brik_keys_v5` (Student-v5) walks forward about 31 mm/s, turns
-  3-6 deg/s, gets up from every fall tried and is rarely left down by kicks. Not run on
-  the real hand yet.
+- **A keyboard-velocity policy** ([docs/velocity_policy.md](docs/velocity_policy.md);
+  the architecture as a slide: [presentation.html](presentation.html)): two PPO teachers,
+  one tracking the smooth scripted crawl (Gait-v5) and one getting up (Getup-v0),
+  distilled by DAgger into one student that sees only the command, a gait clock, the IMU
+  and the encoders (295 inputs, MLP 256-128-64, 16 joint targets at 50 Hz). Released as
+  `brik_keyboard_v1` (Student-v5, model_2997, on Hugging Face). With a key held 8 s in
+  simulation (`scripts/eval_keys.py`) it walks forward 31.2 mm/s, turns +5.3 / -4.1
+  deg/s and goes back -6.5 mm/s (turns, back and sideways stay weak); it gets up from
+  every fall tried and stays down after 0.5 / 0.75 / 1.0 m/s kicks 0 /
+  12 / 25 % of the time (`scripts/eval_survival.py`). Its numpy export ran through the
+  real loop on fake motors and IMU; no real-hand result recorded yet.
+- **Next: SuperMimic** ([project page](https://supermimic.github.io), arXiv:2610.28480): one
+  differentiable world model fit from simulator transitions, the policy trained by
+  backpropagation through short imagined rollouts with a critic. To be replicated for
+  the hand and compared with `brik_keyboard_v1` on the same evaluations; its slide is
+  the second of [presentation.html](presentation.html), title only for now.
 
 What the next training batch should change, from all of it:
 [docs/next_training.md](docs/next_training.md). See [PLAN.md](PLAN.md).
@@ -73,7 +83,11 @@ What the next training batch should change, from all of it:
 | ![zero action](docs/media/zero_action.gif) | ![joint sweep](docs/media/joint_sweep.gif) | ![random actions](docs/media/random_actions.gif) |
 
 All media but the real hand's (`docs/media/real_*.png`, `standup_sim.png`: from logs) are rendered by [`scripts/render_media.py`](scripts/render_media.py) with
-the same model, physics options and action mapping as the environment.
+the same model, physics options and action mapping as the environment. The
+presentation's videos (`docs/media/slides/`) are MuJoCo renders by
+[`scripts/render_slide_media.py`](scripts/render_slide_media.py): each key's clip, the
+two teachers' rollouts and `brik_keyboard_v1` with W held (simulation, not the real
+hand).
 
 ## Technical stack
 
@@ -130,6 +144,7 @@ scripts/
   gait_clips.py        The crawl's clip per command, tested on 45 random simulated hands
   getup_check.py       Which falls the hand can get up from (open-loop search)
   render_media.py      Renders the README images/GIFs into docs/media/
+  render_slide_media.py Renders the presentation's MuJoCo videos into docs/media/slides/
   eval_velocity.py     Fixed velocity commands: how far each policy goes, or watch one
   eval_gait.py         Scripted-crawl policies: how far each command moves the palm
   eval_survival.py     Gait-v1 and its student: getting up, and kicks, next to a still hand
@@ -140,6 +155,8 @@ scripts/
   merge_teachers.py    Two PPO checkpoints -> the two-teacher student's teacher
 PLAN.md            Roadmap and verified progress
 AGENTS.md          Conventions for contributors and coding agents
+presentation.html  The architecture as slides (open in a browser; arrow keys, F for full screen):
+                   1. the keyboard policy, 2. SuperMimic (title only for now)
 ```
 
 ## Installation
@@ -772,6 +789,9 @@ per env), seed 42, TensorBoard logging.
   (side, forward, pip, dip) while the MJCF orders (mcp, rot, pip, dip), and the
   API's thumb limits (`LEAPsim_limits`) differ from the Menagerie ones. Both must
   be reconciled before deployment.
+- The motion and keyboard policies were trained with the real hand's former 350 mA
+  current cap (0.181 N·m in the model); the real loop runs at 450 mA since 2026-11-27
+  (real/README.md), so the real motors can push harder than the simulated ones.
 - The hand's real mass is not verified (no official figure found); the model
   has 0.746 kg.
 - The as-built hand's feet are designed, not printed; the IMU holder is printed, not
@@ -790,6 +810,9 @@ per env), seed 42, TensorBoard logging.
 - LEAP Hand API — https://github.com/leap-hand/LEAP_Hand_API; LEAP Hand simulator
   (actuator values) — https://github.com/leap-hand/LEAP_Hand_Sim
 - ROBOTIS XC330-M288-T e-manual — https://emanual.robotis.com/docs/en/dxl/x/xc330-m288/
+- Q. Liao, Y. Shao, J. Long, K. Zakka, R. Horowitz, P. Abbeel, K. Sreenath,
+  "SuperMimic: Scaling Humanoid Whole-Body Control with One Differentiable World
+  Model", CoRL 2026, arXiv:2610.28480 — https://supermimic.github.io
 - MuJoCo, MuJoCo Warp, RSL-RL, PyTorch
 
 ## License
