@@ -16,6 +16,8 @@ The page sends commands; one session thread runs the loop (wlc.Control) with all
 guards, and plays clips one after the other: stand up, the moves (W S A D Q E), the
 emotes, lie down. Between clips it holds the pose, still checking. STOP (or Esc) lies
 the hand down, then torque off. Everything is logged as with ``wl`` (outputs/real/logs).
+The card "World-model data" (wmdata.py) records every tick for a world model in its own
+file (outputs/real/wm), with markers and command programs; that log is untouched.
 
 With a velocity policy (``kind`` "velocity", a gait student) the same keys walk instead:
 held, the policy gets that command every tick (Control.steer, as ``wl play ... steer``);
@@ -45,6 +47,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 import wlc  # noqa: E402
+import wmdata  # noqa: E402
 from policy import MotionPolicy, VelocityPolicy  # noqa: E402
 
 STATIC = os.path.join(HERE, "static")
@@ -201,7 +204,7 @@ def tilt_of(g):
 class Session:
   """One connection to the hand: torque on from start() to the end of run()."""
 
-  def __init__(self, mode, gains, policies):
+  def __init__(self, mode, gains, policies, allow_noise=False):
     self.mode, self.gains, self.policies = mode, gains, policies
     self.cmds = queue.Queue()
     self.lock = threading.Lock()
@@ -232,6 +235,8 @@ class Session:
     )  # the joystick's command; last logged
     # The last guard that stopped the hand: (event id, time, text).
     self.last_abort = None
+    # Data for a world model (wmdata.py): its own file, markers and programs.
+    self.wm = wmdata.Collector(self, allow_noise)
 
   # --------------------------------------------------------------- from the page
   def event(self, text):
@@ -240,6 +245,7 @@ class Session:
       self.events.append((self.event_id, round(time.time(), 1), text))
       if text.startswith(("ABORT", "session ended")):
         self.last_abort = self.events[-1]
+    self.wm.on_event(text)
 
   def start(self):
     if self.state != "off":
@@ -426,6 +432,7 @@ class Session:
       ]
     with self.lock:
       self.snap = snap
+    self.wm.tick(t)
 
   def play(self, name):
     ctl = self.ctl
@@ -507,6 +514,10 @@ class Session:
     except Exception as e:  # noqa: BLE001 - whatever it was, the page must hear it
       self.event(f"session ended: {type(e).__name__}: {e}")
     finally:
+      try:
+        self.wm.end_session()
+      except Exception as e:  # noqa: BLE001
+        self.event(f"wm: not saved: {e}")
       if rec is not None:
         try:
           rec.close()
@@ -705,6 +716,8 @@ def handler(session, info):
         )
       if path == "/api/state":
         return self.send(200, dict(session.status(), events=session.events_after(0)))
+      if path.startswith("/api/wm/"):
+        return self.send(200, session.wm.api("GET", path, {}))
       if path == "/api/stream":
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -738,6 +751,11 @@ def handler(session, info):
       except json.JSONDecodeError:
         body = {}
       path = self.path.split("?")[0]
+      if path.startswith("/api/wm/"):  # the world-model card
+        out = session.wm.api("POST", path, body)
+        if not out.get("ok"):
+          session.event(f"refused: {out.get('msg')}")
+        return self.send(200, out)
       if path == "/api/connect":
         ok, msg = session.start()
       elif path == "/api/stop":
@@ -762,6 +780,7 @@ def handler(session, info):
           session.ask("clip", name) if name in known else (False, "no such emote")
         )
       elif path == "/api/walk":  # repeated while a key is held: refusals not logged
+        session.wm.operator(body)  # the stick or keys take over from a program
         if body.get("end"):
           ok, msg = session.end_walk()
         elif body.get("stick") is not None:
@@ -808,6 +827,10 @@ def main() -> int:
   ap.add_argument("--port", type=int, default=8765)
   ap.add_argument("--host", default="127.0.0.1")
   ap.add_argument("--gains", default="1200,0,600")
+  ap.add_argument(
+    "--allow-noise", action="store_true",
+    help="let the world-model card add action noise on the real hand (off by default)",
+  )  # fmt: skip
   a = ap.parse_args()
   kind = "twin" if a.twin else "fake" if a.fake else "real"
   gains = tuple(int(x) for x in a.gains.split(","))
@@ -820,7 +843,7 @@ def main() -> int:
     walk=list(WALK),
     commit=repo_commit(),  # the code this server runs
   )
-  session = Session(kind, gains, policies)
+  session = Session(kind, gains, policies, allow_noise=a.allow_noise)
   if kind == "real":
     from leap_hand.hand import raise_on_signals
 

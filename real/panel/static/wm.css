@@ -1,0 +1,30 @@
+/* The world-model card (wm.js). */
+.wm .badge.rec { color: var(--bad); border-color: rgba(255,77,94,.6); background: rgba(255,77,94,.1); }
+.wm .card-title .sub { margin-left: auto; font-family: ui-monospace, monospace; font-size: 11px; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wm-rec { display: flex; gap: 10px; align-items: center; }
+#wm-record { display: flex; align-items: center; gap: 7px; white-space: nowrap; }
+#wm-record .rec-dot { width: 9px; height: 9px; border-radius: 50%; background: #6b7486; display: inline-block; }
+#wm-record.on { border-color: var(--bad); color: var(--bad); }
+#wm-record.on .rec-dot { background: var(--bad); box-shadow: 0 0 8px rgba(255,77,94,.8); animation: wm-blink 1s infinite; }
+@keyframes wm-blink { 50% { opacity: .35; } }
+.wm-count { color: var(--muted); font-size: 12px; line-height: 1.45; }
+.wm-count b { color: var(--text); font-weight: 600; }
+.wm-marks { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; }
+.wm-mark { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 8px 4px; border-radius: 12px; border: 1px solid var(--line); background: #10151e; transition: .12s; }
+.wm-mark b { font-size: 13px; font-weight: 600; }
+.wm-mark small { color: var(--muted); font-size: 10.5px; }
+.wm-mark:hover:not(:disabled) { border-color: var(--warn); }
+.wm-mark.on { border-color: var(--warn); background: rgba(255,176,32,.16); box-shadow: inset 0 0 0 1px var(--warn); }
+.wm-mark.flash { background: rgba(255,176,32,.35); }
+.wm-prog { display: grid; grid-template-columns: 1fr auto; gap: 8px; margin-top: 12px; }
+#wm-go.stop { background: var(--bad); color: white; border-color: transparent; }
+.wm-step { color: var(--muted); font-size: 12px; margin-top: 7px; min-height: 16px; }
+.wm-step b { color: var(--text); }
+.wm-step .warn, .wm-noise .warn { color: var(--warn); }
+.wm-bar { height: 4px; border-radius: 2px; background: #0f131b; margin-top: 6px; overflow: hidden; }
+#wm-bar { height: 100%; width: 0; background: var(--walk); transition: width .3s linear; }
+.wm-noise { display: grid; grid-template-columns: auto 90px 1fr; gap: 8px; align-items: center; margin-top: 12px; }
+.wm-noise select { padding: 5px 8px; }
+.wm-noise .sub { font-size: 11px; }
+.wm-note { font-size: 12px; margin-top: 8px; color: var(--ok); min-height: 15px; }
+.wm-note.bad { color: var(--bad); }
