@@ -215,6 +215,79 @@ STOP as always.
 - No range in its file (the gait students, which have seen one command at a time at fixed
   speeds; or a file exported before the export kept ranges): keys only, at those speeds.
 
+### Recording for a world model
+
+The card **World-model data** (the bottom of the side column; `panel/wmdata.py`) records a
+session as data for a learned world model of the hand: transitions of state and action,
+to mix with the simulator's. It writes its own file,
+`outputs/real/wm/<date>_wm_<mode>_<policy>.npz` (`WL_WM` to change); the panel's log in
+`outputs/real/logs` is untouched, and the two join on `cmd_row` (the tick's row in the
+log's `cmd`). A program walks the hand only as the stick would: started by the operator,
+with the policy Live, and the stick, Stop walking or STOP take over.
+
+**To record** (on the real hand the rules below hold: Mathias' go, someone at the switch):
+
+1. Connect, Stand up, pick the walking policy; Shadow, then Live.
+2. **Record.** From then on every 50 Hz tick is kept: holding, clips and walks (the walks
+   are what the world model learns from).
+3. Walk: the stick or the keys, or a **program** (below). Before the hand reaches the
+   table's edge, release the stick (or Stop walking), switch **Moving it** on, carry it
+   back, switch it off.
+4. Pushes, if the data should hold recoveries: flick the palm, then press **Flick** (or F)
+   right away.
+5. **Stop recording**, or Disconnect (saved at torque off). If the panel dies, the journal
+   it was writing is kept: `python real/panel/wmdata.py --recover <file>.npz.part`.
+
+| Marker | When | What it does to the data |
+| --- | --- | --- |
+| **Flick** (F) | right after you push the palm | the second before the press is cut out (the push is in it: the gyro can't place it, walking alone jumps as much between two ticks), and the recovery after it starts a new segment. Its direction and size are not known on the hand. On the twin it pushes the palm (0.2 m/s, a random direction), recorded, and 3 ticks are cut at the push |
+| **Moving it** (H) | on before you touch the hand, off when you let go | that time, and half a second before it, is dropped; a program stands still meanwhile |
+| **Bad** (B) | anything looked wrong | the segment since the last split is dropped |
+| the loop's own | | a guard's stop, a fall (more than 70° of tilt: the segment ends as a fall), the policy changing, Shadow or Live, a walk starting or ending: each ends a segment |
+
+**Programs** cover a walking policy's band (the `command_range` in its file), the way the
+forward walkers trained: each walk at one speed, ramped up from 0 over 1 s; a turn changing
+at most its full range in a second; a stop at once.
+
+| Program | | Time |
+| --- | --- | --- |
+| `straight` | the band's low, middle and high speed, 8 s each, 3 s still between | 36 s |
+| `turns` | at the middle speed: turning left, then right, at 2/3 of the full turn (8 s each); then one walk turning full left, full right, half, half, straight (4 s each) | 48 s |
+| `stops` | go 2 s, stop 2 s, four times | 16 s |
+| `coverage` | the three | 100 s |
+
+A policy without a range gets `keys`: each of its commands for 6 s. The stick or the keys
+take over while held (the program waits, and ramps up again after); Stop walking, a clip
+or STOP ends it.
+
+**What a row holds** (`wmdata.COLUMNS`): the policy's own input frame that tick (command,
+gait clock, gyro, gravity, joints, joint speeds, last action), its raw action (before
+scale, offset and clip), any noise on it, the targets made from it and the ones sent, the
+driver's setpoints, the joints, speeds and currents after the tick, the motors'
+temperatures (read once a second, off the loop's thread), the stick, how late the tick
+was; on the twin also the palm's linear velocity, height, pose, the tips' and palm's
+contacts and the Flick's push. The file's `meta`: the policy files and their md5, their
+bands and clocks, gains, current limit, guards, the rig file's md5, the IMU's axes, the
+commit (and whether files differed from it), the markers.
+
+**Action noise** (as the simulator's noisy policies, on the raw action, each joint capped
+at 2σ): off by default. On the twin and the fake motors up to σ 0.3; on the real hand
+refused unless the panel was started with `--allow-noise`, and then at most 0.1 (25 mrad
+at the joints), every guard on.
+
+**The transitions.** `wmdata.transitions(file)` gives the walks as episodes: `state`
+(42 numbers a tick: joints 16, joint speeds 16, gravity 3, angular velocity 3, linear
+velocity 3, height 1), `action` (the raw action), `kick`, `contact`, the command and the
+clock, and masks for what the hand can't measure: linear velocity and height (no position
+sensing), the kicks (pushes are cut out, unmarked bumps unknown) and the contacts (no touch
+sensing). The twin gives all of it (or masked as the hand's: `as_real=True`). Recorded on
+the twin without the page, the same programs:
+
+```sh
+uv run python real/panel/wmdata.py --twin --policy forward_medium_it3999 --program coverage \
+    [--repeat 4] [--flicks 10] [--kp 2.6 --cap-ma 450] [--noise 0.1]
+```
+
 The moves were written with clip functions not in `main` yet (`crawl`,
 `backwards`, `turn`, and a sideways crawl:
 the turn's cycle with a shift instead of a turn, the leading finger first, 8 mm a cycle;
