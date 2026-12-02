@@ -297,3 +297,292 @@ def test_move_keys_play_the_gait_clips_a_policy_tracks():
   for key, step in server.MOVES.items():
     assert server.move_clip(key, None) == step
     assert server.move_clip(key, tracker) == server.GAIT_MOVES[key]
+
+
+# ---------------------------------------------------------------------------- world-model data
+def _walker(tmp_path, name="walker", clock=1.0, ranged=True):
+  """A forward walker's file (a clock, the medium band) with small random weights."""
+  import policy
+
+  from walking_leap.env_cfg import ACTION_SCALE
+
+  hist = 5
+  n = hist * sum(policy.CLOCK_SIZES if clock else policy.VELOCITY_SIZES)
+  rng = np.random.default_rng(0)
+  extra = dict(clock_period=clock) if clock else {}
+  if ranged:
+    extra["command_range"] = [[0.025, 0.045], [0.0, 0.0], [-0.15, 0.15]]
+  f = tmp_path / f"{name}.npz"
+  np.savez(
+    f, w0=rng.normal(0, 0.01, (16, n)), b0=np.zeros(16), mean=np.zeros(n), std=np.ones(n),
+    default=wlc.Clip("stand_up").q[-1], scale=ACTION_SCALE, lo=-np.ones(16) * 9,
+    hi=np.ones(16) * 9, kind="velocity", history=hist,
+    command_names=["forward", "forward_left", "forward_right"],
+    command_values=[[0.035, 0, 0], [0.035, 0, 0.1], [0.035, 0, -0.1]], **extra,
+  )  # fmt: skip
+  return str(f)
+
+
+def _wait(cond, s=40):
+  t0 = time.monotonic()
+  while not cond() and time.monotonic() - t0 < s:
+    time.sleep(0.05)
+  assert cond()
+
+
+def test_wm_programs_cover_the_band_as_the_walkers_trained(tmp_path):
+  """The coverage program holds the band's low, middle and high speeds, turns both ways
+  held and while walking, and stops; each walk's speed ramps up from 0 over 1 s, a turn
+  changes at most full range a second, a stop is at once, nothing leaves the range. A
+  policy without a range gets its keys in turn."""
+  import wmdata
+  from policy import VelocityPolicy
+
+  p = VelocityPolicy(_walker(tmp_path))
+  progs = wmdata.programs(p)
+  assert set(progs) == {"coverage", "straight", "turns", "stops"}
+  prog = wmdata.Program("coverage", *progs["coverage"], p)
+  c = []
+  while not prog.done:
+    c.append(prog.next())
+  c = np.array(c)
+  assert len(c) == round(prog.total_s * 50) and 90 < prog.total_s < 110
+  fwd, left, turn = c.T
+  assert (left == 0).all() and fwd.min() >= 0 and fwd.max() <= 0.045 + 1e-12
+  assert np.abs(turn).max() <= 0.15 + 1e-12
+  for v in (0.025, 0.035, 0.045):  # each speed held 7 s or more (8 s, less the ramp)
+    assert (np.abs(fwd - v) < 1e-9).sum() >= 7 * 50 - 1, v
+  assert (np.abs(turn - 0.1) < 1e-9).sum() >= 7 * 50 - 1  # left held, 2/3 of full
+  assert (np.abs(turn + 0.1) < 1e-9).sum() >= 7 * 50 - 1
+  assert np.isclose(turn.max(), 0.15) and np.isclose(turn.min(), -0.15)  # the sweep
+  starts = np.flatnonzero((fwd[1:] > 0) & (fwd[:-1] == 0)) + 1
+  stops = np.flatnonzero((fwd[1:] == 0) & (fwd[:-1] > 0)) + 1
+  assert len(starts) == len(stops) >= 9
+  for i in starts:  # 1 s up, then held
+    assert np.all(np.diff(fwd[i : i + 50]) > 0) and fwd[i + 49] == fwd[i + 50]
+  assert (turn[stops] == 0).all()  # a stop stops the turn too
+  steady = np.setdiff1d(np.arange(1, len(c)), stops)
+  assert np.abs(np.diff(turn))[steady - 1].max() <= 0.3 / 50 + 1e-12
+
+  keys = VelocityPolicy(_walker(tmp_path, "keys", ranged=False))
+  ((name, (title, steps)),) = wmdata.programs(keys).items()
+  assert name == "keys" and [s[2] for s in steps[1::2]] == list(keys.commands)
+
+
+def test_wm_markers_split_and_drop():
+  """A Flick cuts 3 rows at the twin's push (on the hand: the second before it), "moving it" drops from half a second before it
+  went on until it went off, "bad" drops the segment it ends, a fall ends one (and says
+  so), a change of what drove the hand splits."""
+  import wmdata
+
+  n, k = 400, wmdata.SLICES
+  rows = np.zeros((n, wmdata.WIDTH))
+  rows[:, k["kind"]], rows[:, k["live"]], rows[:, k["policy_idx"]] = 1, 1, 0
+  rows[:50, k["kind"]] = 0  # holding, then walking
+  markers = [
+    dict(kind="record_on", tick=0), dict(kind="flick", tick=120, push_tick=100),
+    dict(kind="handled_on", tick=200, drop_from=175), dict(kind="handled_off", tick=260),
+    dict(kind="bad", tick=330), dict(kind="fall", tick=400), dict(kind="record_off", tick=400),
+  ]  # fmt: skip
+  seg, keep, cause, bad = wmdata.segments(rows, markers)
+  assert not keep[99:102].any() and keep[98] and keep[102]
+  assert not keep[175:260].any() and keep[174] and keep[260]
+  assert [int(seg[i]) for i in (0, 50, 102, 260, 330)] == [0, 1, 2, 3, 4]
+  assert seg[49] == 0 and seg[98] == 1 and seg[174] == 2 and seg[399] == 4
+  assert bad == [3]  # [260, 330), the one the press ended
+  assert cause["2"] == "flick" and cause["3"] == "handled" and cause["end_4"] == "fall"
+  hand = [dict(kind="record_on", tick=0), dict(kind="flick", tick=120, push_tick=None)]
+  seg, keep, cause, bad = wmdata.segments(
+    rows, hand
+  )  # the hand's: the second before it
+  assert not keep[70:121].any() and keep[69] and keep[121] and seg[121] == seg[69] + 1
+
+
+def test_wm_noise_only_where_allowed(tmp_path):
+  """Action noise: never on the real hand unless the panel was started with
+  --allow-noise, then at most 0.1; on the policy's raw action, capped at 2 sigma, kept as
+  its last action; off, the policy is as it was."""
+  from types import SimpleNamespace
+
+  import wmdata
+  from policy import VelocityPolicy
+
+  s = SimpleNamespace(mode="real", event=lambda t: None, policy=None)
+  assert not wmdata.Collector(s).set_noise(0.1)["ok"]
+  c = wmdata.Collector(s, allow_noise=True)
+  assert not c.set_noise(0.2)["ok"] and c.set_noise(0.1)["ok"]
+  s.mode = "twin"
+  c = wmdata.Collector(s)
+  assert not c.set_noise(0.7)["ok"] and c.set_noise(0.3)["ok"]
+  p = VelocityPolicy(_walker(tmp_path))
+  clean = VelocityPolicy(_walker(tmp_path))
+  s.policy = p
+  c._noise_on_policy()
+  x = [
+    np.array([0.035, 0, 0]),
+    clean.default,
+    np.zeros(16),
+    np.zeros(3),
+    np.array([0, 0, -1.0]),
+  ]
+  a = p.act(*x)
+  b = clean.act(*x)
+  n = p._wm_noise
+  assert np.abs(n).max() <= 0.6 + 1e-12 and np.abs(n).max() > 0
+  np.testing.assert_allclose(p.last - clean.last, n, atol=1e-12)
+  np.testing.assert_allclose(a - b, p.scale * n, atol=1e-12)
+  c.set_noise(0.0)
+  c._noise_on_policy()
+  assert "net" not in p.__dict__
+
+
+def test_wm_records_what_the_policy_saw_on_the_fake_motors(tmp_path, monkeypatch):
+  """A recording on the fake motors with a program: each walking tick's row is the
+  policy's own input frame (the command the stick gave, its clock, its last action), its
+  raw action and the targets made from it and sent; the markers split it; the
+  transitions mask what the hand can't measure (linear velocity, height, kicks,
+  contacts)."""
+  import hashlib
+
+  import wmdata
+
+  monkeypatch.setattr(wmdata, "OUT", str(tmp_path / "wm"))
+  short = [
+    ("stand still", 0.4, (0.0, 0.0, 0.0)), ("straight", 1.6, (0.035, 0.0, 0.0)),
+    ("turning", 1.0, (0.035, 0.0, 0.1)), ("stop", 0.6, (0.0, 0.0, 0.0)),
+  ]  # fmt: skip
+  monkeypatch.setattr(wmdata, "programs", lambda p: {"short": ("a short one", short)})
+  f = _walker(tmp_path)
+  s = server.Session("fake", (1200, 0, 600), {"walker": f})
+  assert not s.wm.ask_record(True)["ok"]  # not connected
+  assert s.start()[0]
+  _wait(lambda: s.state == "on")
+  assert s.wm.ask_record(True)["ok"]
+  _wait(lambda: s.wm.rec is not None, 5)
+  assert s.ask("clip", "stand_up")[0]
+  _wait(lambda: s.status()["where"] == "stand" and s.clip is None)
+  assert not s.wm.start_program("short")["ok"]  # no velocity policy yet
+  assert s.set_policy("walker", True)[0]
+  assert not s.wm.start_program("nope")["ok"]
+  assert s.wm.start_program("short")["ok"]
+  _wait(lambda: s.walking, 5)
+  time.sleep(2.0)
+  assert s.wm.mark("flick")["ok"]  # the second before it is cut
+  _wait(lambda: s.wm.program is None, 15)
+  _wait(lambda: not s.walking, 10)
+  assert s.wm.mark("handled")["ok"] and s.wm.handled
+  time.sleep(0.3)
+  assert s.wm.mark("handled")["ok"] and not s.wm.handled
+  time.sleep(0.3)
+  assert s.wm.mark("bad")["ok"]
+  st = s.wm.state()
+  assert st["recording"] and st["rows"] > 200 and st["policy_rows"] > 150
+  assert s.stop()[
+    0
+  ]  # still recording: the stop and the lying down too, saved at torque off
+  s.thread.join(60)
+  assert s.state == "off" and s.wm.rec is None and os.path.exists(s.wm.last_file)
+  texts = [e[2] for e in s.events]
+  assert any(t.startswith("program short 2/4: straight") for t in texts)
+  assert "program short: done" in texts
+
+  d = np.load(s.wm.last_file)
+  meta = json.loads(str(d["meta"]))
+  assert meta["gains"] == [1200, 0, 600] and meta["current_limit_ma"] == 450
+  (pol,) = meta["policies"]
+  assert pol["md5"] == hashlib.md5(open(f, "rb").read()).hexdigest()
+  assert pol["command_range"] == [[0.025, 0.045], [0.0, 0.0], [-0.15, 0.15]]
+  assert "commit" in meta and meta["mode"] == "fake"  # None in a copy without git
+  w = d["kind"][:, 0] == 1
+  assert (
+    w.sum() > 150 and (d["exact"][w, 0] == 1).all() and (d["live"][w, 0] == 1).all()
+  )
+  from policy import VelocityPolicy
+
+  p = VelocityPolicy(f)
+  np.testing.assert_allclose(d["policy_q"][w], np.clip(p.default + p.scale * d["action"][w], p.lo, p.hi), atol=1e-5)  # fmt: skip
+  hand = wlc.Hand((1200, 0, 600), fake=True)
+  np.testing.assert_allclose(
+    d["sent"][w], np.clip(d["policy_q"][w], hand.lo, hand.hi), atol=1e-5
+  )
+  np.testing.assert_array_equal(
+    d["command"][w], d["stick"][w]
+  )  # what the stick gave, that tick
+  i = np.flatnonzero(w)
+  pair = i[1:][np.diff(i) == 1]
+  np.testing.assert_allclose(d["last_action"][pair], d["action"][pair - 1], atol=1e-6)
+  fwd = d["command"][w, 0]
+  assert fwd.max() <= 0.035 + 1e-6 and (d["source"][w, 0] == 2).any()
+  go = w & (d["command"][:, 0] > 0)
+  ang = np.unwrap(np.arctan2(d["clock"][go, 0], d["clock"][go, 1]).astype(float))
+  steps = np.diff(ang)[np.diff(np.flatnonzero(go)) == 1]
+  np.testing.assert_allclose(steps, 2 * np.pi / 50, atol=1e-4)  # 1 s period
+  assert np.allclose(d["temps"][w][-50:], 25) and (d["temps_age"][w][-50:] < 2).all()
+  assert np.isfinite(d["late_ms"][w]).all()
+  kinds = [m["kind"] for m in meta["markers"]]
+  assert {"flick", "handled_on", "handled_off", "bad", "stop"} <= set(kinds)
+  log = sorted(f for f in os.listdir(wlc.LOGS) if f.endswith("_panel_fake.npz"))[-1]
+  cmd = np.load(os.path.join(wlc.LOGS, log))["cmd"]
+  rows = d["cmd_row"][:, 0].astype(
+    int
+  )  # every tick from Record to torque off, none missed
+  assert (np.diff(rows) == 1).all() and rows[-1] == len(cmd) - 1
+  np.testing.assert_allclose(d["sent"], cmd[rows, 3:19], atol=1e-5)
+  assert meta["bad_segments"] and not d["keep"].all()
+
+  eps = wmdata.transitions(s.wm.last_file, min_len=10)
+  assert len(eps) == 2  # the walk, cut at the Flick
+  for e in eps:
+    L = len(e["action"])
+    a, b = e["rows"]
+    assert e["state"].shape == (L + 1, 42) and b - a == L
+    assert (~e["state_mask"][38:]).all() and e["state_mask"][:38].all()
+    assert np.isnan(e["state"][:, 38:]).all() and np.isfinite(e["state"][:, :38]).all()
+    assert (
+      np.isnan(e["contact"]).all() and not e["contact_known"] and not e["kick_known"]
+    )
+    np.testing.assert_array_equal(e["action"], d["action"][a:b])
+    np.testing.assert_array_equal(e["state"][:-1, :16], d["q"][a:b])
+    np.testing.assert_array_equal(e["state"][-1, :16], d["q_end"][b - 1])
+
+
+def test_wm_the_twin_gives_the_whole_state(tmp_path, monkeypatch):
+  """On the twin the recording also has the palm's linear velocity, height, contacts and
+  the Flick's push (a known kick); its transitions are whole, or masked as the hand's."""
+  import wmdata
+
+  monkeypatch.setattr(wmdata, "OUT", str(tmp_path / "wm"))
+  short = [("straight", 2.0, (0.035, 0.0, 0.0)), ("stop", 1.0, (0.0, 0.0, 0.0))]
+  monkeypatch.setattr(wmdata, "programs", lambda p: {"short": ("a short one", short)})
+  s = server.Session("twin", (1200, 0, 600), {"walker": _walker(tmp_path)})
+  assert s.start()[0]
+  _wait(lambda: s.state == "on", 60)
+  assert s.ask("clip", "stand_up")[0]
+  _wait(lambda: s.status()["where"] == "stand" and s.clip is None, 60)
+  assert s.set_policy("walker", True)[0]
+  assert s.wm.ask_record(True)["ok"]
+  _wait(lambda: s.wm.rec is not None, 5)
+  assert s.wm.start_program("short")["ok"]
+  _wait(lambda: s.walking, 5)
+  time.sleep(1.0)
+  assert "push" in s.wm.mark("flick")["msg"]
+  _wait(lambda: s.wm.program is None and not s.walking, 20)
+  assert s.wm.ask_record(False)["ok"]
+  _wait(lambda: s.wm.last_file is not None and os.path.exists(s.wm.last_file), 10)
+  assert s.stop()[0]
+  s.thread.join(60)
+  d = np.load(s.wm.last_file)
+  w = d["kind"][:, 0] == 1
+  assert np.isfinite(d["lin_vel"][w]).all() and np.isfinite(d["contact"][w]).all()
+  assert 0.02 < np.median(d["height"][w]) < 0.2  # the palm above the table, m
+  assert d["contact"][w, 1:].sum(1).mean() >= 2  # standing on its tips
+  kicked = np.flatnonzero(np.abs(d["kick"]).sum(1) > 0)
+  assert len(kicked) == 1
+  assert np.isclose(np.linalg.norm(d["kick"][kicked[0], :3]), wmdata.TWIN_FLICK_MS)
+  whole = wmdata.transitions(s.wm.last_file, min_len=10)
+  assert whole and all(e["state_mask"].all() and e["contact_known"] for e in whole)
+  assert all(
+    np.isfinite(e["state"]).all() and np.isfinite(e["contact"]).all() for e in whole
+  )
+  real = wmdata.transitions(s.wm.last_file, min_len=10, as_real=True)
+  assert len(real) == len(whole) and all((~e["state_mask"][38:]).all() for e in real)
