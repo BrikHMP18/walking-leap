@@ -58,6 +58,7 @@ from walking_leap.motion_cfg import (
   walking_leap_velocity_v6_env_cfg,
   walking_leap_velocity_v7_env_cfg,
   walking_leap_velocity_v8_env_cfg,
+  walking_leap_wm_env_cfg,
 )
 from walking_leap.robot import MEASURED_STIFFNESS, TORSION
 from walking_leap.runner import (
@@ -403,6 +404,18 @@ register_mjlab_task(
   task_id="Walking-Leap-Lying-Track-Flat-v1",
   env_cfg=walking_leap_lying_track_v1_env_cfg(),
   play_env_cfg=walking_leap_lying_track_v1_env_cfg(play=True),
+  rl_cfg=walking_leap_crawl_ppo_runner_cfg(),
+  runner_cls=MotionTrackingOnPolicyRunner,
+)
+
+
+# The simulator side of the world-model task (docs/supermimic_plan.md). Registered so that
+# the viewers and the tests can build it; it is trained by scripts/train_wm.py, not by
+# mjlab's PPO `train` (the runner below only satisfies the registry).
+register_mjlab_task(
+  task_id="Walking-Leap-Motion-WM-Flat-v0",
+  env_cfg=walking_leap_wm_env_cfg(),
+  play_env_cfg=walking_leap_wm_env_cfg(play=True),
   rl_cfg=walking_leap_crawl_ppo_runner_cfg(),
   runner_cls=MotionTrackingOnPolicyRunner,
 )

@@ -871,3 +871,62 @@ def walking_leap_velocity_v8_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg
   cfg = walking_leap_velocity_v7_env_cfg(play=play)
   cfg.commands["motion"].motion_file = str(CLIPS_DIR / "gait_smooth2.npz")
   return cfg
+
+
+# The world-model task (docs/supermimic_plan.md): the hand the transitions come from.
+WM_EPISODE_S = 10.0
+WM_FALL_TILT = 0.5  # rad, ends an episode (wm.state.RewardCfg.fall_tilt)
+WM_FALL_HEIGHT = 0.09  # m (wm.state.RewardCfg.fall_height)
+
+
+def walking_leap_wm_env_cfg(
+  play: bool = False, clip: str = "gait_smooth2"
+) -> ManagerBasedRlEnvCfg:
+  """The simulator side of the world-model task: the real hand as Gait-v5 trains it (IMU,
+  stock tips, measured stiffness and torsion, the driver's setpoint limit) in a clean
+  world: no pushes, cables, random physics or fallen starts (AGENTS.md: nothing is
+  randomized until the nominal behaviour is validated). Episodes start on a random frame
+  of ``clip`` and end when the palm falls (``mdp.hand_fallen``) or after
+  ``WM_EPISODE_S``. Rewards, observations and commands are not the training signal here:
+  ``wm.trainer`` computes the goal, the sensors and the reward itself from the state, the
+  same way in the simulator and in the imagined rollouts; the clip supplies the reset
+  poses, the planned command and the gait phase (``mdp.GaitMotionCommand``)."""
+  cfg = walking_leap_motion_env_cfg(
+    play=False,
+    robust=False,
+    cables=False,
+    clip=clip,
+    feet=False,
+    stiffness=MEASURED_STIFFNESS,
+    torsion=TORSION,
+  )
+  old = cfg.commands["motion"]
+  command = mdp.GaitMotionCommandCfg(
+    **{f.name: getattr(old, f.name) for f in fields(old) if f.init},
+    fallen_start_prob=0.0,
+  )
+  command.sampling_mode = "uniform"
+  if play:
+    command.sampling_mode = "start"
+  cfg.commands["motion"] = command
+  old_action = cfg.actions["joint_pos"]
+  cfg.actions["joint_pos"] = mdp.SlewJointPositionActionCfg(
+    **{f.name: getattr(old_action, f.name) for f in fields(old_action) if f.init}
+  )
+  cfg.observations = {
+    "actor": ObservationGroupCfg(
+      terms={"joint_pos": ObservationTermCfg(func=envs_mdp.joint_pos_rel)},
+      enable_corruption=False,
+    )
+  }
+  cfg.rewards = {"upright": RewardTermCfg(func=mdp.palm_upright, weight=1.0)}
+  cfg.terminations = {
+    "time_out": TerminationTermCfg(func=envs_mdp.time_out, time_out=True),
+    "nan_state": TerminationTermCfg(func=envs_mdp.nan_detection),
+    "fallen": TerminationTermCfg(
+      func=mdp.hand_fallen,
+      params={"tilt": WM_FALL_TILT, "min_height": WM_FALL_HEIGHT},
+    ),
+  }
+  cfg.episode_length_s = int(1e9) if play else WM_EPISODE_S
+  return cfg

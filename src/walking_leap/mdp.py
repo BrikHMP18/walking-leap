@@ -617,6 +617,21 @@ def not_fallen(env: ManagerBasedRlEnv, command_name: str) -> torch.Tensor:
   return (~command.fallen).float()
 
 
+def hand_fallen(
+  env: ManagerBasedRlEnv,
+  tilt: float,
+  min_height: float,
+  asset_cfg: SceneEntityCfg = _ROBOT,
+) -> torch.Tensor:
+  """True where the palm is tilted more than ``tilt`` (rad) from upright or lower than
+  ``min_height`` (m) above the ground: the world-model task ends the episode there
+  (the same two rules as ``wm.state.fall_probability``)."""
+  asset: Entity = env.scene[asset_cfg.name]
+  up = -asset.data.projected_gravity_b[:, 2]
+  height = asset.data.root_link_pos_w[:, 2] - env.scene.env_origins[:, 2]
+  return (up < math.cos(tilt)) | (height < min_height)
+
+
 def fallen_too_long(
   env: ManagerBasedRlEnv, command_name: str, limit_s: float
 ) -> torch.Tensor:
