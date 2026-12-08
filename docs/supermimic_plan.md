@@ -221,6 +221,19 @@ These are the trainer's evaluations for seed 42, not a fresh matched baseline te
 a hardware result. The initial smoke's standing behaviour does not describe this later
 checkpoint. The exported actor runs in the existing `real/policy.py` velocity interface.
 
+On Anas's PC, this export is named
+`brik_supermimic_velocity_v0_it20000.npz` (previously
+`brik_supermimic_v0_it20000.npz`). To download the same published export under its
+current deployment name, from the repository root:
+
+```sh
+curl -fL https://huggingface.co/Autobrik/walking-leap/resolve/main/runs/wm/2026-12-03_08-18-59_v0_s42/policy_20000.npz \
+  -o outputs/real/policies/brik_supermimic_velocity_v0_it20000.npz
+```
+
+See [deployment names and recording commands](../real/README.md#deployment-policy-names-on-anass-pc).
+Renaming the export does not establish a new hardware result.
+
 ## Merge validation
 
 - `uv run ruff check src tests scripts` and

@@ -169,6 +169,39 @@ first.
    clips it was trained on, by name); the others play as written. Shadow first, then
    Live, with Mathias there.
 
+### Deployment policy names on Anas's PC
+
+The retained `brik_*` exports in `~/walking-leap/repo/outputs/real/policies/`
+use these names (the operator reported the cleanup and renaming):
+
+- `brik_ppo_gait_v4.npz`: formerly `brik_gait_v4.npz`; PPO tracker of the gait clips.
+- `brik_distilled_velocity_final.npz`: formerly `brik_keyboard_v1.npz` (briefly
+  `brik_distilled_velocity_v1.npz`); the released Student-v5, `model_2997.pt`,
+  distilled velocity policy selected for the recording.
+- `brik_supermimic_velocity_v0_it20000.npz`: formerly
+  `brik_supermimic_v0_it20000.npz`; the SuperMimic-style v0 velocity policy,
+  iteration 20,000.
+
+These are local filenames for the existing exports, not newly trained checkpoints.
+Published Hugging Face filenames and historical experiment names stay unchanged.
+The other `brik_*` exports were removed from this PC's policy folder; the
+`forward_*`, `animations_v2.npz` and `steering_v2.npz` policies were retained.
+Exports are git-ignored: pulling the repository does not download or rename them.
+See [the released student's download command](../docs/velocity_policy.md) and
+[the world-model recording checkpoint](../docs/supermimic_plan.md#available-recording-checkpoint).
+
+From `~/walking-leap/repo`, with the hand lying flat and the IMU connected:
+
+```sh
+real/wl play stand_up steer lie_down --policy brik_distilled_velocity_final --live --label video_distilled_final
+real/wl play stand_up steer lie_down --policy brik_supermimic_velocity_v0_it20000 --live --label video_supermimic_v0
+```
+
+Run each separately. Omit `--live` for shadow first. In the terminal, arrows select
+movement, `,` / `.` select turns, Space stands still and `q` ends steering, then lies
+down and turns torque off. Movement persists until another command is selected.
+The panel instead uses held W/S/A/D/Q/E keys; reload its page after renaming exports.
+
 ### Walking with a velocity policy
 
 A velocity student (`kind` "velocity", exported as in "Other policies") is in the dropdown

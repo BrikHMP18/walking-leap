@@ -63,7 +63,8 @@ the real hand and what to train next).
   one tracking the smooth scripted crawl (Gait-v5) and one getting up (Getup-v0),
   distilled by DAgger into one student that sees only the command, a gait clock, the IMU
   and the encoders (295 inputs, MLP 256-128-64, 16 joint targets at 50 Hz). Released as
-  `brik_keyboard_v1` (Student-v5, model_2997, on Hugging Face). With a key held 8 s in
+  `brik_keyboard_v1` (Student-v5, model_2997, on Hugging Face), deployed locally as
+  `brik_distilled_velocity_final` ([current policy names](real/README.md#deployment-policy-names-on-anass-pc)). With a key held 8 s in
   simulation (`scripts/eval_keys.py`) it walks forward 31.2 mm/s, turns +5.3 / -4.1
   deg/s and goes back -6.5 mm/s (turns, back and sideways stay weak); it gets up from
   every fall tried and stays down after 0.5 / 0.75 / 1.0 m/s kicks 0 /

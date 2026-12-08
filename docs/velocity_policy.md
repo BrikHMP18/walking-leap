@@ -234,14 +234,17 @@ stays the demo policy.
 **Released as `brik_keyboard_v1`** (2026-11-27): `brik_keys_v5b` exported again under a
 name for the panel, the same arrays (only the export time differs); Hugging Face
 `runs/2026-11-27_11-12-30_Walking-Leap-Motion-Gait-Flat-Student-v5_s42/real/brik_keyboard_v1.npz`,
-sha256 04fdcd5c4e0d... On the hand's PC:
+sha256 04fdcd5c4e0d... Its current deployment filename on Anas's PC is
+`brik_distilled_velocity_final.npz`; the published checkpoint and arrays are unchanged.
+See [deployment names and recording commands](../real/README.md#deployment-policy-names-on-anass-pc).
+On the hand's PC:
 
 ```sh
 cd ~/walking-leap/repo && git pull
-wget -O outputs/real/policies/brik_keyboard_v1.npz \
+wget -O outputs/real/policies/brik_distilled_velocity_final.npz \
   https://huggingface.co/Autobrik/walking-leap/resolve/main/runs/2026-11-27_11-12-30_Walking-Leap-Motion-Gait-Flat-Student-v5_s42/real/brik_keyboard_v1.npz
-sha256sum outputs/real/policies/brik_keyboard_v1.npz   # 04fdcd5c4e0d...
-real/panel/run        # Connect, Stand up, Policy: brik_keyboard_v1, Shadow, then Live; hold W A S D Q E
+sha256sum outputs/real/policies/brik_distilled_velocity_final.npz   # 04fdcd5c4e0d...
+real/panel/run        # Connect, Stand up, Policy: brik_distilled_velocity_final, Shadow, then Live; hold W A S D Q E
 ```
 
 In simulation: `uv run python scripts/steer_student.py outputs/hf/runs/2026-11-27_11-12-30_Walking-Leap-Motion-Gait-Flat-Student-v5_s42 --checkpoint model_2997.pt --fallen`.

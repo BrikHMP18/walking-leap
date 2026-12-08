@@ -240,7 +240,8 @@ The trainings below that are checked come from a branch, not from this milestone
     - [x] Its numpy export through the real loop on fake motors and IMU
           (`real/wl play stand_up steer lie_down --policy brik_keyboard_v1 --fake`:
           torque off OK, no lost ticks)
-    - [ ] On the real hand: `brik_keyboard_v1` on the panel, shadow then live
+    - [ ] On the real hand: `brik_distilled_velocity_final` (published as
+          `brik_keyboard_v1`) on the panel, shadow then live
   - [ ] SuperMimic for the hand (Liao et al., CoRL 2026, arXiv:2610.28480): one
         differentiable world model fit from simulator transitions, the policy trained by
         backpropagation through short imagined rollouts with a critic; compare with
