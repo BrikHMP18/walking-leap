@@ -1,6 +1,7 @@
 """Crawling lying down: the deep crawls, the lying pose the tasks start from, and a lying
 velocity policy on the loop and the panel (steer_lying: from lying back to lying)."""
 
+import hashlib
 import json
 import os
 import sys
@@ -38,11 +39,19 @@ def test_the_deep_crawls_lie_and_stay_under_3_rad_s():
     assert name in dict(server.EMOTES), name
 
 
-def test_the_trackers_library_is_the_four_crawls():
+def test_the_trackers_library_preserves_v0_training_data():
+  """The v0 tracker keeps its four-cycle library after panel clips became one cycle."""
   from walking_leap import clips
 
-  d = np.load(clips.CLIPS_DIR / "crawl_deep.npz")
-  assert len(d["joint_pos"]) == sum(len(wlc.Clip(n).q) for n in DEEP)
+  # 4639720 generated this library; 3a6a089 intentionally changed only panel clips.
+  # Updating it requires a new task version, not comparison with today's panel clips.
+  path = clips.CLIPS_DIR / "crawl_deep.npz"
+  assert hashlib.sha256(path.read_bytes()).hexdigest() == (
+    "5ec3bdae0f4ef5eaa5bd38bccab4909237ba45bc7354c044d173fedc18e896e7"
+  )
+  with np.load(path) as d:
+    assert d["joint_pos"].shape == (2766, 16)
+    assert all(np.isfinite(d[k]).all() for k in d.files)
 
 
 def test_a_fake_session_crawls_lying_with_a_lying_policy(tmp_path):

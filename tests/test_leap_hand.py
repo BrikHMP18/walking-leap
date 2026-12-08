@@ -558,7 +558,10 @@ def test_the_loops_hand_drives_the_fake_in_the_repos_order():
   q0 = np.zeros(16)
   q0[wlc.JOINT_NAMES.index("if_mcp")] = 0.4
   with wlc.Hand((1200, 0, 600), fake=True, q0=q0) as hand:
-    assert hand.cfg.current_limit_ma == wlc.CURRENT_LIMIT_MA == 450 and hand.h.gains == (1200, 0, 600)
+    assert (
+      hand.cfg.current_limit_ma == wlc.CURRENT_LIMIT_MA == 450
+      and hand.h.gains == (1200, 0, 600)
+    )
     assert (hand.h.sim_mode == MODE_CURRENT_BASED_POSITION).all()
     assert (hand.h.sim_goal_current == 450).all()
     s, q, dq, cur, qc = hand.read()

@@ -1,10 +1,15 @@
-# SuperMimic for the LEAP hand — implementation plan (draft, nothing run yet)
+# SuperMimic for the LEAP hand — experimental implementation and validation plan
 
 Paper: arXiv:2610.28480. Reference code: `HybridRobotics/supermimic` (Apache-2.0), cloned
 read-only at `../supermimic` (commit 5fb9229, 2026-11-21). Goal: replicate its loop (one
 differentiable world model fit from simulator transitions, policy and critic trained by
 BPTT through short imagined rollouts) on the LEAP hand, then compare it with
 `brik_keyboard_v1` (Student-v5) on the same evaluations.
+
+The implementation now exists as a single-actor adaptation (see the progress log).
+The phases below describe the broader replication target; unchecked items must not be
+read as completed. The earlier smoke report is historical evidence, not a fresh run
+performed during merge validation. No successful locomotion claim follows from it.
 
 ## What the reference code is (read, not run)
 
@@ -204,3 +209,32 @@ committed every 300 s, upload to `Autobrik/walking-leap` at the end. Differences
   40 iterations, H100): finite losses, world-model loss 0.58 -> 0.18, no falls, evaluation
   and checkpoint written; about 0.5 s per iteration at that size (eager PyTorch, no CUDA
   graphs). Evaluation after 40 iterations: every key about 0 mm/s (it stands), as expected.
+
+## Available recording checkpoint
+
+The published run `runs/wm/2026-12-03_08-18-59_v0_s42` includes
+`model_20000.pt` and its numpy export `policy_20000.npz`. Its
+[metrics.jsonl](https://huggingface.co/Autobrik/walking-leap/blob/main/runs/wm/2026-12-03_08-18-59_v0_s42/metrics.jsonl)
+logs forward 26.0 mm/s, back -16.8 mm/s, left 12.1 mm/s, right -1.35 mm/s and turns
++10.3 / -13.4 deg/s at iteration 20,000, with zero logged falls for these commands.
+These are the trainer's evaluations for seed 42, not a fresh matched baseline test or
+a hardware result. The initial smoke's standing behaviour does not describe this later
+checkpoint. The exported actor runs in the existing `real/policy.py` velocity interface.
+
+## Merge validation
+
+- `uv run ruff check src tests scripts` and
+  `uv run ruff format --check src tests scripts`: passed.
+- `CUDA_VISIBLE_DEVICES="" uv run pytest -q`: 188 passed, including all 12
+  `tests/test_wm.py` cases. Local log: `/tmp/walking-leap-merge-pytest.log`.
+- `modal run --detach cluster/modal_train.py --task Walking-Leap-Flat-v0 --iterations 10 --num-envs 512 --no-wandb --no-upload --wait`:
+  completed on H100. Local log: `/tmp/walking-leap-merge-smoke.log`; Modal volume
+  `walking-leap-runs`, run
+  `logs/rsl_rl/walking_leap_flat/2026-12-08_00-06-38_Walking-Leap-Flat-v0_s42`.
+  This is a baseline regression smoke, not a new world-model learning result.
+- The available v0 iteration-20,000 export loaded with `real.policy.VelocityPolicy`;
+  its output agreed with the saved torch actor within `3.6e-6` on 32 seeded random
+  input windows. No hardware was operated.
+- The older lying tracker library is intentionally frozen at commit `4639720`.
+  Its regression test now pins that asset, rather than comparing its frame count with
+  the panel clips shortened later in `3a6a089`. No motion asset or existing task changed.

@@ -69,11 +69,18 @@ the real hand and what to train next).
   every fall tried and stays down after 0.5 / 0.75 / 1.0 m/s kicks 0 /
   12 / 25 % of the time (`scripts/eval_survival.py`). Its numpy export ran through the
   real loop on fake motors and IMU; no real-hand result recorded yet.
-- **Next: SuperMimic** ([project page](https://supermimic.github.io), arXiv:2610.28480): one
-  differentiable world model fit from simulator transitions, the policy trained by
-  backpropagation through short imagined rollouts with a critic. To be replicated for
-  the hand and compared with `brik_keyboard_v1` on the same evaluations; its slide is
-  the second of [presentation.html](presentation.html), title only for now.
+- **Experimental SuperMimic-style training** ([implementation and validation plan](docs/supermimic_plan.md)):
+  `src/walking_leap/wm/` fits a differentiable world model from simulator transitions
+  and trains a keyboard-velocity actor through imagined rollouts. The separate task
+  `Walking-Leap-Motion-WM-Flat-v0`, training script, Modal launcher and policy viewer
+  are implemented. This uses one actor with mixed imitation/velocity rewards, rather
+  than the paper's two encoders and shared decoder. The published v0 run's
+  [iteration-20,000 simulator evaluation](https://huggingface.co/Autobrik/walking-leap/blob/main/runs/wm/2026-12-03_08-18-59_v0_s42/metrics.jsonl)
+  logs forward 26.0 mm/s, back -16.8 mm/s and turns +10.3 / -13.4 deg/s, with zero
+  logged falls; sideways right remains weak. These are one seed's training evaluations,
+  not a matched multi-seed comparison or evidence of real-hand locomotion.
+  Use `scripts/train_wm.py` to train and `scripts/watch_wm.py` to view its checkpoints;
+  the registry's PPO runner is not the world-model trainer.
 
 What the next training batch should change, from all of it:
 [docs/next_training.md](docs/next_training.md). See [PLAN.md](PLAN.md).
@@ -758,6 +765,12 @@ per env), seed 42, TensorBoard logging.
   whose sliders start at 0.1 and crash the viewer for this 0.05 m/s command.
 
 ## Known limitations
+
+- The world-model path is experimental: CPU checks verify mechanics and export;
+  multi-seed performance and real-hand deployment remain unverified.
+  Its actor uses five frames of encoders, palm IMU, command, gait clock and previous
+  action (295 inputs); simulator-only height and linear velocity stay in the learned
+  state and reward. See [the validation plan](docs/supermimic_plan.md).
 
 - Walking is trained at one speed on the nominal model only (`Flat-v0`, simulation).
   Its gait relies partly on fingertip sliding, whose real-world friction is

@@ -246,6 +246,13 @@ The trainings below that are checked come from a branch, not from this milestone
         backpropagation through short imagined rollouts with a critic; compare with
         `brik_keyboard_v1` on `scripts/eval_keys.py` and `eval_survival.py`, and fill the
         second slide of `presentation.html`
+    - [x] Experimental implementation: `src/walking_leap/wm/`, `scripts/train_wm.py`,
+          `cluster/modal_wm.py`, `scripts/watch_wm.py` and the separate
+          `Walking-Leap-Motion-WM-Flat-v0` task. Mechanics and numpy export verified by
+          all 12 CPU tests in `tests/test_wm.py` (full CPU suite: 188 passed);
+          `Walking-Leap-Flat-v0`, 512 envs, ten iterations on Modal passed. Multi-seed
+          comparison and deployment remain open. This is a single-actor adaptation,
+          not the full paper architecture.
   - [ ] A velocity-command student: distill v1 (teacher, given the planner's
         reference for a commanded velocity) into a policy that sees only the command,
         encoders and IMU, then fine-tune it with PPO on velocity tracking
