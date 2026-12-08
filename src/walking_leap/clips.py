@@ -451,6 +451,21 @@ def write_gait(
   return motion
 
 
+def fast_gait_motion(hand: RealHand) -> Motion:
+  """Write the separate fast-v0 forward/turn reference; preserve all older clips."""
+  from walking_leap import gait
+
+  targets, velocity, phase = gait.fast_targets(hand.model)
+  motion = replay("gait_fast_v0", hand, q=targets)
+  save(
+    motion,
+    hand,
+    CLIPS_DIR / "gait_fast_v0.npz",
+    extra={"command": velocity, "phase": phase, "joint_targets": targets},
+  )
+  return motion
+
+
 GAIT_KEYS = (  # command, axis of (forward, left, turn), sign
   ("forward", 0, 1),
   ("back", 0, -1),

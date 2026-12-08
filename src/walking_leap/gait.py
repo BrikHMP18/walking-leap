@@ -51,6 +51,19 @@ FAST_TURN_COMMANDS = {
   "turn_right": (0.0, 0.0, -np.radians(40.0)),
 }
 
+# Separate fast v0 reference: only the three primary commands and standing.
+# Kept separate from FAST_TURN_COMMANDS so gait_smooth2 and existing task IDs stay fixed.
+FAST_GAIT_COMMANDS = {
+  "forward": (0.030, 0.0, 0.0),
+  "turn_left": (0.0, 0.0, np.radians(40.0)),
+  "turn_right": (0.0, 0.0, -np.radians(15.0)),
+  "stand": (0.0, 0.0, 0.0),
+}
+FAST_GAIT_CRAWLER = {"swing_s": 0.14, "drag_s": 0.20, "smooth": 0.5}
+FAST_GAIT_TARGET_RATE = 5.0  # rad/s, same setpoint slew as the real driver
+FAST_GAIT_CYCLES = 3  # per primary command in the versioned reference
+
+
 FRONT = ("if", "mf", "rf")
 FAST_MARGIN = 0.004  # m, the CoM's distance from every support edge
 THUMB_LEAN = 0.003  # m, CoM behind the front row while the thumb steps
@@ -506,3 +519,34 @@ def training_targets(
   ``smooth``: see SMOOTH_IK (0 for gait.npz, SMOOTH_IK for gait_smooth.npz)."""
   crawler = Crawler(m, thumb_drag=True, smooth=smooth)
   return plan(crawler, training_commands(), with_phase=with_phase, table=table)
+
+
+def fast_commands(cycles: int = FAST_GAIT_CYCLES) -> list[str]:
+  """Fast-v0 reference order: forward, left turn, right turn, with standing gaps."""
+  return [
+    key
+    for command in FAST_GAIT_COMMANDS
+    if command != "stand"
+    for key in [*([command] * cycles), "stand"]
+  ]
+
+
+def fast_targets(
+  m: mujoco.MjModel, commands: list[str] | None = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+  """Fast-v0 joint targets at 50 Hz, planned command (m/s, rad/s) and gait phase.
+
+  Slew is applied before physics replay and export; no actuator or friction change.
+  The command labels describe the requested motion, not the measured displacement.
+  """
+  crawler = Crawler(m, thumb_drag=True, **FAST_GAIT_CRAWLER)
+  targets, velocity, phase = plan(
+    crawler,
+    fast_commands() if commands is None else commands,
+    with_phase=True,
+    table=FAST_GAIT_COMMANDS,
+  )
+  step = FAST_GAIT_TARGET_RATE * KEYFRAME_S
+  for i in range(1, len(targets)):
+    targets[i] = targets[i - 1] + np.clip(targets[i] - targets[i - 1], -step, step)
+  return targets, velocity, phase

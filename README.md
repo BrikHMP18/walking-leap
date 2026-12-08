@@ -83,6 +83,12 @@ the real hand and what to train next).
   Use `scripts/train_wm.py` to train and `scripts/watch_wm.py` to view its checkpoints;
   the registry's PPO runner is not the world-model trainer.
 
+- **Fast scripted reference v0** ([generation and validation](docs/gait_fast.md)):
+  `gait_fast_v0.npz` is a separate forward/left-turn/right-turn reference, with 5 rad/s
+  target slew. Nominal replay is faster than smooth2 in all three motions; each and a
+  mixed sequence stayed up on 45/45 sampled simulated hands. The original gait and
+  existing trained policies are preserved. No policy has been trained on fast v0 yet.
+
 What the next training batch should change, from all of it:
 [docs/next_training.md](docs/next_training.md). See [PLAN.md](PLAN.md).
 

@@ -206,6 +206,17 @@ The trainings below that are checked come from a branch, not from this milestone
   - [x] `real/clips/gait_forward.npz` (`scripts/gait_real_clip.py`): three smooth forward
         cycles, stand to stand, on the panel; 45 of 45 random hands up, at most 13.2 deg
         from the clip's "down" (the loop stops past 15). Not run on the real hand yet
+  - [ ] Separate fast-v0 scripted reference for forward and both turns
+    - [x] Generate `gait_fast_v0.npz` without replacing smooth2; verify reproduction,
+          5 rad/s target slew and faster actual nominal motion with
+          `test_fast_gait_file_is_up_to_date_and_rate_limited` and
+          `test_fast_gait_improves_measured_nominal_speed` (full CPU suite: 192 passed)
+    - [x] Open-loop model-variation check: forward, both turns and a mixed sequence
+          each stay up on 45/45 hands, no palm contact or MuJoCo warnings
+          (`scripts/gait_clips.py --fast --hands 45 --cycles 3 --mix 12 --write-library
+          --out outputs/gait_fast`; report `outputs/gait_fast/gait_fast_v0/validation.json`)
+    - [ ] Train and evaluate a new task/policy version on the fast reference; longer
+          rollouts and additional model seeds before any hardware use
   - [ ] A keyboard-velocity policy that walks fast, takes pushes and gets up
         (docs/velocity_policy.md): teachers Gait-v2 and Getup-v0, a student of both, PPO
         on the student's own task; the panel's velocity mode (W A S D Q E held)

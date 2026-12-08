@@ -290,6 +290,65 @@ def test_gait_file_is_up_to_date(name):
   assert (1 - 2 * (x * x + y * y)).min() > np.cos(np.radians(15.0))  # tilt < 15 deg
 
 
+def test_fast_gait_file_is_up_to_date_and_rate_limited():
+  """Fast v0 is reproduced from the planner, with deployable target slew and labels."""
+  hand = clips.RealHand()
+  targets, velocity, phase = gait.fast_targets(hand.model)
+  motion = clips.replay("gait_fast_v0", hand, q=targets)
+  with np.load(clips.CLIPS_DIR / "gait_fast_v0.npz") as saved:
+    assert np.allclose(saved["joint_targets"], targets, atol=1e-6)
+    assert np.allclose(saved["joint_pos"], motion.qpos[:, 7:], atol=2e-3)
+    assert np.allclose(saved["command"], velocity, atol=1e-6)
+    assert np.allclose(saved["phase"], phase)
+    assert saved["fps"][0] == clips.FPS
+    assert set(clips.gait_cycle_periods("gait_fast_v0")) == {
+      "forward",
+      "turn_left",
+      "turn_right",
+    }
+  assert np.abs(np.diff(targets, axis=0)).max() / gait.KEYFRAME_S <= (
+    gait.FAST_GAIT_TARGET_RATE + 1e-9
+  )
+  assert motion.qpos[:, 2].min() > 0.10
+  w, x, y, z = motion.qpos[:, 3:7].T
+  assert (1 - 2 * (x * x + y * y)).min() > np.cos(np.radians(15.0))
+  assert all(warning.number == 0 for warning in hand.data.warning)
+
+
+@pytest.mark.parametrize("command", ["forward", "turn_left", "turn_right"])
+def test_fast_gait_improves_measured_nominal_speed(command):
+  """Faster actual motion than smooth2 with identical physics and 5 rad/s slew."""
+  hand = clips.RealHand()
+  sequence = [command] * 3
+  old = gait.Crawler(hand.model, thumb_drag=True, smooth=gait.SMOOTH_IK)
+  baseline, labels, _ = gait.plan(
+    old, sequence, with_phase=True, table=gait.FAST_TURN_COMMANDS
+  )
+  fast, fast_labels, _ = gait.fast_targets(hand.model, sequence)
+  rates = []
+  for targets, command_labels in ((baseline, labels), (fast, fast_labels)):
+    step = gait.FAST_GAIT_TARGET_RATE * gait.KEYFRAME_S
+    for i in range(1, len(targets)):
+      targets[i] = targets[i - 1] + np.clip(targets[i] - targets[i - 1], -step, step)
+    motion = clips.replay(command, hand, q=targets)
+    # Each profile has its own startup duration.
+    start = int(np.flatnonzero(np.any(command_labels != 0, axis=1))[0])
+    q = motion.qpos[start:]
+    w, x, y, z = q[:, 3:7].T
+    yaw = np.unwrap(np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
+    duration = (len(q) - 1) * gait.KEYFRAME_S
+    if command == "forward":
+      forward = np.array([np.cos(yaw[0]), np.sin(yaw[0])])
+      speed = float((q[-1, :2] - q[0, :2]) @ forward / duration)
+    else:
+      sign = 1 if command == "turn_left" else -1
+      speed = float(sign * (yaw[-1] - yaw[0]) / duration)
+    rates.append(speed)
+    assert all(warning.number == 0 for warning in hand.data.warning)
+    assert q[:, 2].min() > 0.10
+  assert rates[1] > 1.05 * rates[0] > 0
+
+
 def test_gait_task_sees_the_imu():
   cfg = load_env_cfg(GAIT_TASK)
   assert cfg.commands["motion"].motion_file.endswith("gait.npz")

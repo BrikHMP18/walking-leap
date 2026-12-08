@@ -131,22 +131,25 @@ def tile(videos: list[np.ndarray], cols: int) -> np.ndarray:
   return np.concatenate(rows, axis=1)
 
 
-def write(name: str, frames: np.ndarray) -> None:
-  OUT.mkdir(parents=True, exist_ok=True)
-  path = OUT / name
+def write(name: str, frames: np.ndarray, out: Path = OUT) -> None:
+  out.mkdir(parents=True, exist_ok=True)
+  path = out / name
   mediapy.write_video(path, frames, fps=FPS, crf=26)
   print(
     f"wrote {path.relative_to(ROOT)}: {len(frames)} frames {frames.shape[2]}x{frames.shape[1]}"
   )
 
 
-def clips(m: mujoco.MjModel) -> None:
+def clips(m: mujoco.MjModel, clip: str = CLIP) -> None:
   """Two cycles of each key's longest stretch in the clip."""
-  data = np.load(CLIPS_DIR / f"{CLIP}.npz")
+  data = np.load(CLIPS_DIR / f"{clip}.npz")
   fps = int(data["fps"][0])
   cmd = data["command"]
-  periods = gait_cycle_periods(CLIP)
+  periods = gait_cycle_periods(clip)
+  out = OUT if clip == CLIP else ROOT / "outputs" / "clips" / clip / "media"
   for key, axis, sign in GAIT_KEYS:
+    if key not in periods:
+      continue
     on = (np.sign(cmd[:, axis]) == sign) & (np.count_nonzero(cmd, axis=1) == 1)
     edges = np.diff(np.concatenate([[0], on.astype(int), [0]]))
     starts, ends = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
@@ -174,7 +177,7 @@ def clips(m: mujoco.MjModel) -> None:
       aim=centre + [0.0, 0.0, 0.05],
       arrows=key_arrows(axis, sign, centre, heading(qpos[0, 3:7])),
     )
-    write(f"clip_{key}.mp4", video)
+    write(f"clip_{key}.mp4", video, out=out)
 
 
 def key_arrows(axis: int, sign: int, centre: np.ndarray, yaw: float) -> list:
@@ -309,11 +312,12 @@ def main() -> None:
   parser.add_argument(
     "--device", default="cuda:0" if torch.cuda.is_available() else "cpu"
   )
+  parser.add_argument("--clip", default=CLIP, help="reference for --only clips")
   args = parser.parse_args()
   todo = args.only or ("clips", "teachers", "student")
   m = build_model(as_built=True, feet=False)
   if "clips" in todo:
-    clips(m)
+    clips(m, args.clip)
   if "teachers" in todo:
     teachers(m, args.device)
   if "student" in todo:
