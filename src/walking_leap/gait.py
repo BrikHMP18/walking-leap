@@ -63,6 +63,15 @@ FAST_GAIT_CRAWLER = {"swing_s": 0.14, "drag_s": 0.20, "smooth": 0.5}
 FAST_GAIT_TARGET_RATE = 5.0  # rad/s, same setpoint slew as the real driver
 FAST_GAIT_CYCLES = 3  # per primary command in the versioned reference
 
+# Separate experimental forward profile; fast v0 and its turns remain frozen.
+AGGRESSIVE_GAIT_CRAWLER = {
+  "swing_s": 0.08,
+  "drag_s": 0.15,
+  "smooth": 0.25,
+  "lift": 0.014,
+}
+AGGRESSIVE_FORWARD_STEP = 0.030  # m per planned cycle, not measured displacement
+
 
 FRONT = ("if", "mf", "rf")
 FAST_MARGIN = 0.004  # m, the CoM's distance from every support edge
@@ -546,7 +555,29 @@ def fast_targets(
     with_phase=True,
     table=FAST_GAIT_COMMANDS,
   )
+  _limit_targets(targets)
+  return targets, velocity, phase
+
+
+def _limit_targets(targets: np.ndarray) -> None:
+  """Apply the driver's 5 rad/s setpoint slew in place at 50 Hz."""
   step = FAST_GAIT_TARGET_RATE * KEYFRAME_S
   for i in range(1, len(targets)):
     targets[i] = targets[i - 1] + np.clip(targets[i] - targets[i - 1], -step, step)
+
+
+def aggressive_targets(
+  m: mujoco.MjModel, cycles: int = 32
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+  """Aggressive-v0 forward targets, command and phase at 50 Hz; same physics."""
+  if cycles < 1:
+    raise ValueError("cycles must be positive")
+  crawler = Crawler(m, thumb_drag=True, **AGGRESSIVE_GAIT_CRAWLER)
+  targets, velocity, phase = plan(
+    crawler,
+    ["forward"] * cycles,
+    with_phase=True,
+    table={"forward": (AGGRESSIVE_FORWARD_STEP, 0.0, 0.0)},
+  )
+  _limit_targets(targets)
   return targets, velocity, phase

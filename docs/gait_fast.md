@@ -88,9 +88,10 @@ checks regeneration, target slew, labels, nominal stance/tilt and warning counte
 `test_fast_gait_improves_measured_nominal_speed` checks all three actual velocities
 against smooth2 under identical physics and slew limits.
 
-This reference does not change the deployed distilled or SuperMimic policies. Longer
-rollouts, additional model seeds, tracking by a learned policy and real-hand execution
-remain unvalidated. Turning still includes lateral drift; these are not ideal turns
+This reference does not change the deployed distilled or SuperMimic policies.
+[Later long-turn and aggressive-forward demos](gait_demos.md) have separate generators
+and bounded nominal checks. Long-horizon model-variation tests, additional seeds,
+tracking by a learned policy and real-hand execution remain unvalidated. Turning still includes lateral drift; these are not ideal turns
 about a fixed point.
 
 ## Validation record

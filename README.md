@@ -88,6 +88,9 @@ the real hand and what to train next).
   target slew. Nominal replay is faster than smooth2 in all three motions; each and a
   mixed sequence stayed up on 45/45 sampled simulated hands. The original gait and
   existing trained policies are preserved. No policy has been trained on fast v0 yet.
+  [Long turns and aggressive forward](docs/gait_demos.md) can be regenerated with
+  `scripts/generate_gait_demos.py` and viewed together with `scripts/watch_gait_demos.py`;
+  generated clips, logs and videos stay under git-ignored `outputs/`.
 
 What the next training batch should change, from all of it:
 [docs/next_training.md](docs/next_training.md). See [PLAN.md](PLAN.md).
@@ -772,6 +775,11 @@ per env), seed 42, TensorBoard logging.
   whose sliders start at 0.1 and crash the viewer for this 0.05 m/s command.
 
 ## Known limitations
+
+- The aggressive forward and 95-degree turns are scripted reference demos. The
+  45-model check covers short aggressive rollouts; the long demos have nominal-only
+  checks. Aggressive forward still drifts, and an aerial running gait is unestablished.
+  See [reproduction and limits](docs/gait_demos.md).
 
 - The world-model path is experimental: CPU checks verify mechanics and export;
   multi-seed performance and real-hand deployment remain unverified.

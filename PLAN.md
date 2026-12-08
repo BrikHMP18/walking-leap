@@ -215,6 +215,14 @@ The trainings below that are checked come from a branch, not from this milestone
           each stay up on 45/45 hands, no palm contact or MuJoCo warnings
           (`scripts/gait_clips.py --fast --hands 45 --cycles 3 --mix 12 --write-library
           --out outputs/gait_fast`; report `outputs/gait_fast/gait_fast_v0/validation.json`)
+    - [x] Persist the selected aggressive forward and measured 95-degree turns as
+          generators (`scripts/generate_gait_demos.py`), with outputs ignored;
+          verify reproduction, actual-angle stopping and 5 rad/s targets in
+          `tests/test_gait_demos.py`
+    - [x] Native parallel reference viewer (`scripts/watch_gait_demos.py`): headless
+          replay and real window startup verified; complete CPU worker loops, including
+          renderer stalls, verified by `test_worker_completes_physics_after_a_render_stall`
+          (native uninterrupted rendered-loop validation remains unconfirmed on this host)
     - [ ] Train and evaluate a new task/policy version on the fast reference; longer
           rollouts and additional model seeds before any hardware use
   - [ ] A keyboard-velocity policy that walks fast, takes pushes and gets up
