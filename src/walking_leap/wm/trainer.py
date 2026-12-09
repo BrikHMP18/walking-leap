@@ -43,6 +43,7 @@ class TrainCfg:
   collect_steps: int = 2  # simulator steps per iteration
   action_noise: float = 0.1  # std of the noise on the executed action (action units)
   iterations: int = 20000
+  max_minutes: float = 0.0  # also stop after this wall-clock time (0: no limit)
   # World model.
   wm_hidden: tuple[int, ...] = (512, 512, 512)
   wm_lr: float = 2e-4
@@ -146,6 +147,18 @@ class Trainer:
       self.ring[self._first] = frame[self._first][:, None]
     self._first[:] = False
 
+  def _act(self, ring: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The policy's own action and the one the simulator runs (with exploration noise).
+    A hook: the model-free baselines (``walking_leap.mf``) explore their own way."""
+    clean = self.actor(ring)
+    return clean, clean + torch.randn_like(clean) * self.cfg.action_noise
+
+  def _after_step(
+    self, terminated: torch.Tensor, truncated: torch.Tensor, broken: torch.Tensor
+  ) -> None:
+    """Called after each simulator step of ``collect``; a hook for the baselines, whose
+    replay records which stored step ended in a fall."""
+
   @torch.no_grad()
   def collect(self, steps: int, replay_clip: bool = False) -> dict[str, float]:
     """Play ``steps`` steps; ``replay_clip``: command the clip's own joints open loop
@@ -164,9 +177,9 @@ class Trainer:
       if replay_clip:
         nxt = (self.motion.time_steps + 1).clamp(max=self.clip.frames - 1)
         clean = (self.clip.joint_pos[nxt] - self.hand.default) / self.hand.scale
+        executed = clean + torch.randn_like(clean) * self.cfg.action_noise
       else:
-        clean = self.actor(self.ring)
-      executed = clean + torch.randn_like(clean) * self.cfg.action_noise
+        clean, executed = self._act(self.ring)
       self.replay.insert(
         clip_frame=self.frame_idx,
         ep_step=self.ep_step,
@@ -181,6 +194,7 @@ class Trainer:
       new_frames = self.motion.time_steps.clone()
       jumped = (new_frames != self.frame_idx + 1) & ~done
       broken = done | jumped
+      self._after_step(terminated, truncated, broken)
       ids = torch.nonzero(done[self.n_mimic :]).squeeze(-1)
       self.keys.reset(ids)
       self.state = st.read_state(self.env)
@@ -518,6 +532,8 @@ class Trainer:
         self.fit_world_model()
     metrics: dict[str, float] = {}
     while self.iteration < cfg.iterations:
+      if cfg.max_minutes and (time.time() - start) / 60.0 >= cfg.max_minutes:
+        break
       stats = self.collect(cfg.collect_steps)
       wm = self.fit_world_model()
       pi = self.improve_policy()

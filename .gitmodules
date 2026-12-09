@@ -1,0 +1,12 @@
+[submodule "third_party/sac"]
+	path = third_party/sac
+	url = git@github.com:haarnoja/sac.git
+[submodule "third_party/TD3"]
+	path = third_party/TD3
+	url = https://github.com/sfujim/TD3
+[submodule "third_party/PPO-PyTorch"]
+	path = third_party/PPO-PyTorch
+	url = https://github.com/nikhilbarhate99/PPO-PyTorch
+[submodule "third_party/pytorch_sac"]
+	path = third_party/pytorch_sac
+	url = https://github.com/denisyarats/pytorch_sac

@@ -33,6 +33,7 @@ if "--igpu" not in sys.argv:
 import argparse  # noqa: E402
 import math  # noqa: E402
 import time  # noqa: E402
+from pathlib import Path  # noqa: E402
 
 import mujoco  # noqa: E402
 import mujoco.viewer  # noqa: E402
@@ -92,12 +93,26 @@ def rotz(q: np.ndarray, angle: float) -> np.ndarray:
   return np.array([c * w - s * z, c * x - s * y, c * y + s * x, c * z + s * w])
 
 
-def chained(clip: str, key: str) -> tuple[np.ndarray, np.ndarray, int]:
-  """qpos rows (palm xyz, quat, 16 joints) of ``key``'s cycles chained end to start,
-  the mean commanded velocity, and the number of cycles."""
-  d = np.load(clips.CLIPS_DIR / f"{clip}.npz")
+def load(source: str) -> np.lib.npyio.NpzFile:
+  """A clip by name (``assets/clips/<name>.npz``) or by path to an .npz."""
+  path = Path(source) if source.endswith(".npz") else clips.CLIPS_DIR / f"{source}.npz"
+  return np.load(path)
+
+
+def main_key(source: str) -> str:
+  """The key most of a file's moving frames are labelled with."""
+  labels = [k for k in (key_of(c) for c in load(source)["command"]) if k is not None]
+  return max(set(labels), key=labels.count)
+
+
+def chained(source: str, key: str) -> dict:
+  """``key``'s cycles in ``source`` chained end to start: qpos rows (palm xyz, quat,
+  16 joints), the planner's mean command label, the number of cycles, and the
+  velocity the clip actually achieves (forward, left mm/s; turn deg/s), per cycle in
+  the heading at the cycle's first frame."""
+  d = load(source)
   cmd, joints = d["command"], d["joint_pos"]
-  pos, quat = d["body_pos_w"][:, 0], d["body_quat_w"][:, 0]
+  pos, quat = d["body_pos_w"][:, 0].astype(float), d["body_quat_w"][:, 0].astype(float)
   labels = [key_of(c) for c in cmd]
   segments, start = [], 0
   for i in range(1, len(cmd) + 1):
@@ -108,8 +123,10 @@ def chained(clip: str, key: str) -> tuple[np.ndarray, np.ndarray, int]:
         segments.append((start, i))
       start = i
   rows, xy, heading = [], np.zeros(2), 0.0
+  moved = np.zeros(3)
   for a, b in segments:
-    turn = heading - yaw_of(quat[a])
+    ya = yaw_of(quat[a])
+    turn = heading - ya
     c, s = math.cos(turn), math.sin(turn)
     for f in range(a, b):
       rel = pos[f, :2] - pos[a, :2]
@@ -118,11 +135,24 @@ def chained(clip: str, key: str) -> tuple[np.ndarray, np.ndarray, int]:
         np.concatenate([[p[0], p[1], pos[f, 2]], rotz(quat[f], turn), joints[f]])
       )
     xy, heading = rows[-1][:2].copy(), yaw_of(rows[-1][3:7])
-  return np.array(rows), cmd[[a for a, _ in segments]].mean(0), len(segments)
+    d_xy = pos[b - 1, :2] - pos[a, :2]
+    moved += [
+      math.cos(ya) * d_xy[0] + math.sin(ya) * d_xy[1],
+      -math.sin(ya) * d_xy[0] + math.cos(ya) * d_xy[1],
+      math.remainder(yaw_of(quat[b - 1]) - ya, 2 * math.pi),
+    ]
+  seconds = len(rows) / clips.FPS
+  return {
+    "qpos": np.array(rows),
+    "command": cmd[[a for a, _ in segments]].mean(0),
+    "cycles": len(segments),
+    "achieved": np.array([1e3 * moved[0], 1e3 * moved[1], math.degrees(moved[2])])
+    / seconds,
+  }
 
 
-def scene(keys: list[str]) -> mujoco.MjModel:
-  """One LEAP hand per key (prefix ``<key>/``) on a floor, as scripted_gaits.build."""
+def scene(names: list[str]) -> mujoco.MjModel:
+  """One LEAP hand per name (prefix ``<name>/``) on a floor, as scripted_gaits.build."""
   cfg = robot.get_leap_hand_cfg(
     as_built=True,
     folded_thumb=True,
@@ -159,11 +189,11 @@ def scene(keys: list[str]) -> mujoco.MjModel:
   )
   sun = spec.worldbody.add_light(pos=(0.8, -0.8, 2.0), dir=(-0.3, 0.3, -1.0))
   sun.type = mujoco.mjtLightType.mjLIGHT_DIRECTIONAL
-  for key in keys:
+  for name in names:
     hand = Entity(cfg).spec
     for k in list(hand.keys):
       hand.delete(k)
-    spec.attach(hand, prefix=f"{key}/", frame=spec.worldbody.add_frame())
+    spec.attach(hand, prefix=f"{name}/", frame=spec.worldbody.add_frame())
   m = spec.compile()
   m.opt.disableflags |= mujoco.mjtDisableBit.mjDSBL_CONTACT  # kinematic playback only
   m.vis.headlight.ambient[:] = 0.4
@@ -175,34 +205,62 @@ def main() -> None:
   parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
   parser.add_argument("--clip", default="gait_smooth2")
   parser.add_argument("--keys", nargs="+", default=list(KEYS), choices=KEYS)
+  parser.add_argument(
+    "--files",
+    nargs="+",
+    metavar="LABEL=PATH",
+    help="one hand per .npz file (each file's main key), one row each; replaces --keys",
+  )
   parser.add_argument("--igpu", action="store_true", help="render on the Intel iGPU")
   args = parser.parse_args()
 
-  model = scene(args.keys)
+  if args.files:  # (prefix, label, source, key, offset)
+    entries = []
+    for i, spec in enumerate(args.files):
+      label, path = spec.split("=", 1)
+      entries.append((f"h{i}", label, path, main_key(path), (0.0, -i * SPACING)))
+  else:
+    entries = [
+      (
+        key,
+        LABEL[key],
+        args.clip,
+        key,
+        (PLACE[key][0] * SPACING, -PLACE[key][1] * SPACING),
+      )
+      for key in args.keys
+    ]
+  model = scene([e[0] for e in entries])
   data = mujoco.MjData(model)
   hands = []
-  for key in args.keys:
-    qpos, command, cycles = chained(args.clip, key)
-    col, row = PLACE[key]
-    offset = np.array([col * SPACING, -row * SPACING])
-    qpos = qpos.copy()
+  for prefix, label, source, key, offset in entries:
+    clip = chained(source, key)
+    qpos = clip["qpos"].copy()
     qpos[:, :2] += offset
-    adr = model.jnt_qposadr[model.joint(f"{key}/floating_base").id]
     turn = key.startswith("turn")
-    value = math.degrees(command[2]) if turn else 1e3 * max(command[:2], key=abs)
+    axis = 2 if turn else (1 if key in ("left", "right") else 0)
+    scale = 1.0 if turn else 1e3
+    planned = (
+      math.degrees(clip["command"][2]) if turn else scale * clip["command"][axis]
+    )
+    unit = "deg/s" if turn else "mm/s"
     text = (
-      f"{LABEL[key]}  {value:+.1f} {'deg/s' if turn else 'mm/s'}  ({cycles} cycles)"
+      f"{label}  planned {planned:+.1f}, clip {clip['achieved'][axis]:+.1f} {unit}"
+      f"  ({clip['cycles']} cycles)"
     )
     hands.append(
       {
         "qpos": qpos,
-        "adr": adr,
+        "adr": model.jnt_qposadr[model.joint(f"{prefix}/floating_base").id],
         "frame": 0,
         "text": text,
-        "palm": model.body(f"{key}/palm").id,
+        "palm": model.body(f"{prefix}/palm").id,
+        "offset": np.array(offset),
       }
     )
     print(f"{text}: {len(qpos) / clips.FPS:.1f} s loop", flush=True)
+  centre = np.mean([h["offset"] for h in hands], axis=0)
+  title = "files" if args.files else args.clip
 
   paused, restart = [False], [False]
 
@@ -215,7 +273,7 @@ def main() -> None:
   with mujoco.viewer.launch_passive(
     model, data, key_callback=callback, show_left_ui=False, show_right_ui=False
   ) as viewer:
-    viewer.cam.lookat[:] = [0.85, -SPACING / 2, 0.05]
+    viewer.cam.lookat[:] = [centre[0] + 0.25, centre[1], 0.05]
     viewer.cam.azimuth, viewer.cam.elevation, viewer.cam.distance = 90, -50, 1.8
     # set_texts locks the viewer itself: call it outside ``viewer.lock()`` (inside, it
     # deadlocks the window).
@@ -223,7 +281,7 @@ def main() -> None:
       (
         None,
         mujoco.mjtGridPos.mjGRID_TOPLEFT,
-        f"{args.clip}: Space pause, Backspace restart",
+        f"{title}: Space pause, Backspace restart",
         "",
       )
     )

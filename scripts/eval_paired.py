@@ -74,6 +74,9 @@ class NpzPolicy:
     self.names = [str(k) for k in d["command_names"]]
     self.source = str(d["source"]) if "source" in d.files else ""
     self.sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+    # Model-free baselines (walking_leap.mf.nets.export_policy): TD3 and SAC bound their
+    # actions as squash_bound * tanh(net output). real/policy.py has no such field.
+    self.squash = t(d["squash_bound"]) if "squash_bound" in d.files else None
 
   @torch.no_grad()
   def __call__(self, x: torch.Tensor) -> torch.Tensor:
@@ -82,6 +85,8 @@ class NpzPolicy:
       x = x @ w.T + b
       if k < len(self.W) - 1:
         x = torch.where(x > 0, x, torch.expm1(x))
+    if self.squash is not None:
+      x = self.squash * torch.tanh(x)
     return x.float()
 
 
@@ -252,6 +257,8 @@ def check_against_loop(policy: NpzPolicy, path: Path, device: str) -> float:
     x = st.actor_input(window).to(device)
     mine = policy(x).cpu().numpy()[0]
     theirs = ref.net(x.cpu().numpy()[0].astype(float))
+    if policy.squash is not None:
+      theirs = policy.squash.cpu().numpy() * np.tanh(theirs)
     worst = max(worst, float(np.abs(mine - theirs).max()))
   return worst
 
