@@ -102,6 +102,9 @@ class OffPolicyCfg(TrainCfg):
   ftd3_v_min: float = -10.0  # MuJoCoPlaygroundArgs.v_min (returns here: about -5..5)
   ftd3_v_max: float = 10.0  # MuJoCoPlaygroundArgs.v_max
   ftd3_critic_hidden: int = 1024  # BaseArgs.critic_hidden_dim: 1024-512-256, ReLU
+  # Multi-step returns (FastTD3's ``num_steps``: 8 in its IsaacLab settings for 4096
+  # environments, 1 in MuJoCo Playground). 1 = the benchmark's one-step transitions.
+  ftd3_n_step: int = 1
   # FastSAC: holosoma's fast_sac preset (third_party/holosoma/src/holosoma/holosoma/
   # config_values/algo.py) and agent (agents/fast_sac/fast_sac_agent.py).
   fsac_batch: int = 8192  # batch_size
@@ -153,6 +156,70 @@ class TransitionReplay(Replay):
       self.data["clock"][e, slots],
       hand,
     )
+
+  def transitions_n(
+    self, batch: int, trainer: Trainer, steps: int, gamma: float
+  ) -> dict[str, torch.Tensor]:
+    """``batch`` multi-step transitions (t -> t+steps): ``reward`` is the discounted sum
+    of the one-step rewards of ``transitions`` up to a fall or to ``steps`` steps,
+    ``not_done`` is 0 where a fall ended it, and ``window1`` / ``feats1`` / ``last1``
+    are those of t+steps (bootstrap with gamma**steps). Stretches that cross a timeout
+    or a jump of the clip before ending are left out."""
+    n, dev = self.filled, self.device
+    want = 3 * batch
+    env = torch.randint(self.envs, (want,), device=dev)
+    age = torch.randint(0, n - steps, (want,), device=dev)
+    k = torch.arange(steps + 1, device=dev)
+    slots = self._slot(age[:, None] + k[None])  # [want, steps + 1]
+    e = env[:, None]
+    term = self.term[e, slots[:, :-1]]  # the step k ended in a fall
+    cont = self.ep_step[e, slots[:, 1:]] == self.ep_step[e, slots[:, :-1]] + 1
+    reached = torch.cat(
+      [torch.ones_like(term[:, :1]), (~term[:, :-1]).cumprod(1).bool()], dim=1
+    )  # step k is played (no fall before it)
+    bad = (reached & ~term & ~cont).any(1)
+    good = (~bad).nonzero().squeeze(-1)
+    pick = good[torch.randint(len(good), (batch,), device=dev)]
+    env, age, slots = env[pick], age[pick], slots[pick]
+    term, reached = term[pick], reached[pick]
+    e = env[:, None]
+    hand, d = trainer.hand, self.data
+    mimic = (env < trainer.n_mimic).float()
+    s_now, s_next = slots[:, :-1], slots[:, 1:]
+    _, _, ref_q, ref_g = trainer.clip.at(self.clip_frame[e, s_next])
+    r = st.reward(
+      d["state"][e, s_next],
+      d["action"][e, s_now],
+      d["last_action"][e, s_now],
+      d["command"][e, s_next],
+      ref_q,
+      ref_g,
+      mimic[:, None],
+      trainer.cfg.reward,
+      hand,
+    )
+    live = (reached & ~term).float()  # the step pays its reward
+    disc = gamma ** torch.arange(steps, device=dev, dtype=r.dtype)
+    reward = (r * live * disc[None]).sum(1)
+    not_done = (~term.any(1)).float()
+    s0, sn = slots[:, 0], slots[:, -1]
+    return {
+      "window0": self.window(env, age, hand),
+      "window1": self.window(env, age + steps, hand),
+      "feats0": Critic.features(
+        d["state"][env, s0], d["command"][env, s0], d["clock"][env, s0], mimic
+      ),
+      "feats1": Critic.features(
+        d["state"][env, sn], d["command"][env, sn], d["clock"][env, sn], mimic
+      ),
+      "action": d["action"][env, s0],
+      "reward": reward[:, None],
+      "not_done": not_done[:, None],
+      "last0": d["last_action"][env, s0],
+      "last1": d["last_action"][env, sn],
+      "env": env,  # for tests
+      "age": age,
+    }
 
   def transitions(self, batch: int, trainer: Trainer) -> dict[str, torch.Tensor]:
     """``batch`` transitions (t -> t+1) with their reward; see the module docstring."""
@@ -655,8 +722,12 @@ class OffPolicyTrainer(Trainer):
     gamma = cfg.ftd3_gamma if td3 else cfg.fsac_gamma
     sums: dict[str, float] = {}
     counts: dict[str, int] = {}
+    n_step = cfg.ftd3_n_step if td3 else 1
     for k in range(cfg.collect_steps * n):
-      b = self.replay.transitions(batch, self)
+      if n_step > 1:
+        b = self.replay.transitions_n(batch, self, n_step, gamma)
+      else:
+        b = self.replay.transitions(batch, self)
       x0 = torch.cat([b["feats0"], b["last0"]], dim=-1)
       x1 = torch.cat([b["feats1"], b["last1"]], dim=-1)
       if self.iteration < cfg.freeze_norm_after:
@@ -664,7 +735,7 @@ class OffPolicyTrainer(Trainer):
       w0, w1 = st.add_noise(b["window0"]), st.add_noise(b["window1"])
       reward = b["reward"].squeeze(-1)
       bootstrap = b["not_done"].squeeze(-1)
-      discount = torch.full_like(reward, gamma)
+      discount = torch.full_like(reward, gamma**n_step)
       self.grad_steps += 1
       if td3:
         out = fasttd3_update(
