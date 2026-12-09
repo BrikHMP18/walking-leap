@@ -4,7 +4,9 @@ The actors read exactly what ``wm.model.Actor`` reads (295 numbers: command, gai
 gyro, gravity, joints, joint speeds and last action, five steps) through the same input
 normalizer and hidden layers. TD3 and SAC bound their actions with a tanh scaled per
 joint by ``bound`` (``action_bound``: 1 rad from the stance, symmetric, so that action 0
-is still the stance); PPO uses ``wm.model.Actor`` unchanged.
+is still the stance); PPO uses ``wm.model.Actor`` unchanged. FastTD3 and FastSAC use
+the same two actors (FastSAC samples with ``scaled_squashed_sample``, holosoma's
+convention) and the categorical twin critics ``DistQ``.
 """
 
 from __future__ import annotations
@@ -82,6 +84,10 @@ class GaussianActor(nn.Module):
     y, logp = squashed_sample(*self.mean_std(st.actor_input(window)))
     return self.bound * y, logp
 
+  def sample_scaled(self, window: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """FastSAC's sample: (action in action units [B, 16], log p in action units [B])."""
+    return scaled_squashed_sample(*self.mean_std(st.actor_input(window)), self.bound)
+
 
 def squashed_sample(
   mu: torch.Tensor, std: torch.Tensor
@@ -116,6 +122,135 @@ class TwinQ(nn.Module):
 
   def Q1(self, feats: torch.Tensor, action: torch.Tensor) -> torch.Tensor:  # noqa: N802
     return self.q1(self._x(feats, action))
+
+
+def scaled_squashed_sample(
+  mu: torch.Tensor, std: torch.Tensor, scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """FastSAC's sample (holosoma ``fast_sac.Actor.get_actions_and_log_probs``): action =
+  ``scale * tanh(u)``, u ~ N(mu, std) (``Normal.rsample``), and log p(action) [B] in
+  action units: the normal's log-density minus log(1 - tanh(u)^2 + 1e-6) minus
+  log(scale + 1e-6), summed over the joints. Unlike ``squashed_sample`` (pytorch_sac),
+  the density is of the scaled action, so the entropy target is in action units."""
+  dist = torch.distributions.Normal(mu, std)
+  u = dist.rsample()
+  y = torch.tanh(u)
+  logp = dist.log_prob(u) - torch.log(1 - y.pow(2) + 1e-6) - torch.log(scale + 1e-6)
+  return y * scale, logp.sum(-1)
+
+
+def c51_projection(
+  next_probs: torch.Tensor,
+  rewards: torch.Tensor,
+  bootstrap: torch.Tensor,
+  discount: torch.Tensor,
+  support: torch.Tensor,
+  v_min: float,
+  v_max: float,
+) -> torch.Tensor:
+  """The categorical (C51) TD target of FastTD3 (``DistributionalQNetwork.projection``,
+  third_party/FastTD3/fast_td3/fast_td3.py; holosoma's FastSAC uses the same): the
+  next-state distribution ``next_probs`` [B, A] over ``support`` [A], shifted to
+  r + bootstrap * discount * z, clipped to [v_min, v_max] and split onto the two
+  nearest atoms. ``rewards``, ``bootstrap``, ``discount``: [B]. The per-row offsets are
+  ``arange(B) * A`` (exact) where the reference uses a float linspace (the same values
+  while they are exactly representable)."""
+  batch, atoms = next_probs.shape
+  delta_z = (v_max - v_min) / (atoms - 1)
+  target_z = rewards[:, None] + bootstrap[:, None] * discount[:, None] * support
+  target_z = target_z.clamp(v_min, v_max)
+  b = (target_z - v_min) / delta_z
+  lower = torch.floor(b).long()
+  upper = torch.ceil(b).long()
+  is_int = lower == upper
+  lower_mask = is_int & (lower > 0)
+  upper_mask = is_int & (lower == 0)
+  lower = torch.where(lower_mask, lower - 1, lower)
+  upper = torch.where(upper_mask, upper + 1, upper)
+  offset = (torch.arange(batch, device=next_probs.device) * atoms)[:, None]
+  proj = torch.zeros_like(next_probs)
+  proj.view(-1).index_add_(
+    0, (lower + offset).view(-1), (next_probs * (upper.float() - b)).view(-1)
+  )
+  proj.view(-1).index_add_(
+    0, (upper + offset).view(-1), (next_probs * (b - lower.float())).view(-1)
+  )
+  return proj
+
+
+def _dist_mlp(kind: str, n_in: int, hidden: int, atoms: int) -> nn.Sequential:
+  """One C51 critic. "fasttd3": FastTD3's DistributionalQNetwork (net + fc_head: ReLU,
+  no normalization; third_party/FastTD3/fast_td3/fast_td3.py). "fastsac": holosoma's
+  (Linear, LayerNorm, SiLU; agents/fast_sac/fast_sac.py). Widths h, h/2, h/4."""
+  widths = (hidden, hidden // 2, hidden // 4)
+  layers: list[nn.Module] = []
+  for w in widths:
+    layers.append(nn.Linear(n_in, w))
+    if kind == "fastsac":
+      layers += [nn.LayerNorm(w), nn.SiLU()]
+    elif kind == "fasttd3":
+      layers.append(nn.ReLU())
+    else:
+      raise ValueError(f"unknown critic kind {kind}")
+    n_in = w
+  layers.append(nn.Linear(n_in, atoms))
+  return nn.Sequential(*layers)
+
+
+class DistQ(nn.Module):
+  """Twin categorical critics (FastTD3 / FastSAC) over the critic features of
+  ``wm.model.Critic`` plus the previous action (the one the reward's action-rate term
+  charges), normalized like ``TwinQ``, and the action / bound. The interface is the
+  references' (``forward`` -> logits [2, B, A], ``projection``, ``get_value``), so the
+  update rules run unchanged on their networks in tests/test_mf.py."""
+
+  IN = CRITIC_IN + st.N_JOINTS  # critic features + previous action
+
+  def __init__(
+    self,
+    kind: str,
+    hidden: int,
+    num_atoms: int,
+    v_min: float,
+    v_max: float,
+    bound: torch.Tensor,
+  ) -> None:
+    super().__init__()
+    self.inputs = Normalizer(self.IN)
+    self.qnets = nn.ModuleList(
+      [_dist_mlp(kind, self.IN + st.N_JOINTS, hidden, num_atoms) for _ in range(2)]
+    )
+    self.v_min, self.v_max = v_min, v_max
+    self.register_buffer("q_support", torch.linspace(v_min, v_max, num_atoms))
+    self.register_buffer("bound", bound.clone())
+
+  def _x(self, feats: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
+    return torch.cat([self.inputs(feats), action / self.bound], dim=-1)
+
+  def forward(self, feats: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
+    x = self._x(feats, action)
+    return torch.stack([q(x) for q in self.qnets])
+
+  def projection(
+    self,
+    feats: torch.Tensor,
+    action: torch.Tensor,
+    rewards: torch.Tensor,
+    bootstrap: torch.Tensor,
+    discount: torch.Tensor,
+  ) -> torch.Tensor:
+    probs = torch.softmax(self(feats, action), dim=-1)
+    return torch.stack(
+      [
+        c51_projection(
+          p, rewards, bootstrap, discount, self.q_support, self.v_min, self.v_max
+        )
+        for p in probs
+      ]
+    )
+
+  def get_value(self, probs: torch.Tensor) -> torch.Tensor:
+    return (probs * self.q_support).sum(-1)
 
 
 @torch.no_grad()

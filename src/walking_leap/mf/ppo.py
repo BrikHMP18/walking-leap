@@ -31,7 +31,9 @@ from walking_leap.wm.trainer import TrainCfg, Trainer
 
 @dataclass
 class PPOCfg(TrainCfg):
-  max_minutes: float = 360.0  # 6 H100 hours, the same for every method (Dec 9)
+  max_minutes: float = (
+    240.0  # 4 H100 hours, the same for every method (Dec 9, cut from 6 h)
+  )
   eval_every_min: float = 10.9
   steps_per_env: int = 24
   epochs: int = 5

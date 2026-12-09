@@ -10,3 +10,14 @@
 [submodule "third_party/pytorch_sac"]
 	path = third_party/pytorch_sac
 	url = https://github.com/denisyarats/pytorch_sac
+[submodule "third_party/FastTD3"]
+	path = third_party/FastTD3
+	url = https://github.com/younggyoseo/FastTD3.git
+[submodule "third_party/holosoma"]
+	path = third_party/holosoma
+	url = https://github.com/amazon-far/holosoma.git
+	shallow = true
+[submodule "third_party/FlashSAC"]
+	path = third_party/FlashSAC
+	url = https://github.com/Holiday-Robot/FlashSAC.git
+	shallow = true

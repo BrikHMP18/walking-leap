@@ -1,12 +1,12 @@
-"""Train a model-free baseline (TD3, SAC or PPO) on the world-model task.
+"""Train a model-free baseline (TD3, SAC, FastTD3, FastSAC or PPO) on the world-model task.
 
   uv run python scripts/train_mf.py --algo td3 --name smoke --num-envs 256 --max-minutes 3
   modal run --detach cluster/modal_mf.py --algo sac --name sac   # a full run (H100)
 
 The task, the reward, the inputs and the evaluation are SuperMimic's (``wm.trainer``);
 only the way the actor's gradient is obtained changes (``walking_leap.mf``). Every field
-of ``OffPolicyCfg`` (td3, sac) or ``PPOCfg`` (ppo) is an option, as in train_wm.py. A
-run stops after ``--max-minutes`` of wall-clock training (default: SuperMimic v0's 217.7).
+of ``OffPolicyCfg`` (td3, sac, fasttd3, fastsac) or ``PPOCfg`` (ppo) is an option, as in train_wm.py. A
+run stops after ``--max-minutes`` of wall-clock training (default 240: 4 H100-hours).
 """
 
 import argparse
@@ -30,7 +30,9 @@ from walking_leap.mf.ppo import PPOCfg, PPOTrainer  # noqa: E402
 
 def main() -> None:
   pre = argparse.ArgumentParser(add_help=False)
-  pre.add_argument("--algo", choices=("td3", "sac", "ppo"), required=True)
+  pre.add_argument(
+    "--algo", choices=("td3", "sac", "fasttd3", "fastsac", "ppo"), required=True
+  )
   algo = pre.parse_known_args()[0].algo
   cfg_cls = PPOCfg if algo == "ppo" else OffPolicyCfg
   parser = argparse.ArgumentParser(

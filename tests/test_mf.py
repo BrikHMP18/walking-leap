@@ -17,6 +17,7 @@ import copy
 import functools
 import importlib
 import importlib.util
+import math
 import sys
 import types
 from pathlib import Path
@@ -545,3 +546,341 @@ def test_soft_update_polyak_params_and_copies_buffers():
     assert torch.equal(p, s)
   for tb, b in zip(target.buffers(), net.buffers(), strict=True):
     assert tb.data_ptr() != b.data_ptr()
+
+
+##
+# FastTD3 and FastSAC (third_party/FastTD3, third_party/holosoma).
+##
+
+
+def _load_file(name: str, path: Path) -> types.ModuleType:
+  spec = importlib.util.spec_from_file_location(name, path)
+  mod = importlib.util.module_from_spec(spec)
+  with no_bytecode():
+    spec.loader.exec_module(mod)
+  return mod
+
+
+@functools.cache
+def ref_fasttd3() -> types.ModuleType:
+  """FastTD3's networks (fast_td3/fast_td3.py imports only torch)."""
+  return _load_file("ref_fasttd3", THIRD / "FastTD3" / "fast_td3" / "fast_td3.py")
+
+
+@functools.cache
+def ref_fastsac() -> types.ModuleType:
+  """holosoma's FastSAC networks (agents/fast_sac/fast_sac.py imports only torch; the
+  holosoma package itself is not imported)."""
+  path = THIRD / "holosoma" / "src" / "holosoma" / "holosoma" / "agents" / "fast_sac"
+  return _load_file("ref_fastsac", path / "fast_sac.py")
+
+
+def ref_fasttd3_step(
+  i, global_step, actor, qnet, qnet_target, actor_opt, q_opt, data, cfg
+) -> None:
+  """FastTD3's training step, transcribed from third_party/FastTD3/fast_td3/train.py
+  (``update_main``, ``update_pol``, ``soft_update`` and the loop around them) without
+  AMP, compile or gradient clipping, ``use_cdq`` True, 1-step returns."""
+  F_ = torch.nn.functional
+  actions = data["actions"]
+  clipped_noise = torch.randn_like(actions)
+  clipped_noise = clipped_noise.mul(cfg["policy_noise"]).clamp(
+    -cfg["noise_clip"], cfg["noise_clip"]
+  )
+  next_state_actions = (actor(data["next_obs"]) + clipped_noise).clamp(-1.0, 1.0)
+  with torch.no_grad():
+    p1, p2 = qnet_target.projection(
+      data["next_obs"],
+      next_state_actions,
+      data["rewards"],
+      data["bootstrap"],
+      data["discount"],
+    )
+    v1, v2 = qnet_target.get_value(p1), qnet_target.get_value(p2)
+    dist = torch.where(v1.unsqueeze(1) < v2.unsqueeze(1), p1, p2)
+  qf1, qf2 = qnet(data["obs"], actions)
+  qf_loss = (
+    -torch.sum(dist * F_.log_softmax(qf1, dim=1), dim=1).mean()
+    - torch.sum(dist * F_.log_softmax(qf2, dim=1), dim=1).mean()
+  )
+  q_opt.zero_grad(set_to_none=True)
+  qf_loss.backward()
+  q_opt.step()
+  do_pol = (
+    i % cfg["policy_frequency"] == 1
+    if cfg["num_updates"] > 1
+    else global_step % cfg["policy_frequency"] == 0
+  )
+  if do_pol:
+    qf1, qf2 = qnet(data["obs"], actor(data["obs"]))
+    qf1_value = qnet.get_value(F_.softmax(qf1, dim=1))
+    qf2_value = qnet.get_value(F_.softmax(qf2, dim=1))
+    actor_loss = -torch.minimum(qf1_value, qf2_value).mean()
+    actor_opt.zero_grad(set_to_none=True)
+    actor_loss.backward()
+    actor_opt.step()
+  with torch.no_grad():
+    src_ps = [p.data for p in qnet.parameters()]
+    tgt_ps = [p.data for p in qnet_target.parameters()]
+    torch._foreach_mul_(tgt_ps, 1.0 - cfg["tau"])
+    torch._foreach_add_(tgt_ps, src_ps, alpha=cfg["tau"])
+
+
+def ref_fastsac_step(
+  i, global_step, actor, qnet, qnet_target, log_alpha, opts, data, cfg
+) -> None:
+  """holosoma's FastSAC training step, transcribed from agents/fast_sac/
+  fast_sac_agent.py (``_update_main``, ``_update_pol`` and the loop's soft update)
+  without AMP, multi-GPU or gradient clipping, ``use_autotune`` True."""
+  F_ = torch.nn.functional
+  actor_opt, q_opt, alpha_opt = opts
+  rewards, bootstrap, discount = data["rewards"], data["bootstrap"], data["discount"]
+  with torch.no_grad():
+    next_actions, next_logp, _ = actor.get_actions_and_log_probs(data["next_obs"])
+    target_distributions = qnet_target.projection(
+      data["next_obs"],
+      next_actions,
+      rewards - discount * bootstrap * log_alpha.exp() * next_logp,
+      bootstrap,
+      discount,
+    )
+  q_outputs = qnet(data["obs"], data["actions"])
+  critic_log_probs = F_.log_softmax(q_outputs, dim=-1)
+  critic_losses = -torch.sum(target_distributions * critic_log_probs, dim=-1)
+  qf_loss = critic_losses.mean(dim=1).sum(dim=0)
+  q_opt.zero_grad(set_to_none=True)
+  qf_loss.backward()
+  q_opt.step()
+  alpha_opt.zero_grad(set_to_none=True)
+  alpha_loss = (-log_alpha.exp() * (next_logp.detach() + cfg["target_entropy"])).mean()
+  alpha_loss.backward()
+  alpha_opt.step()
+  do_pol = (
+    i % cfg["policy_frequency"] == 1
+    if cfg["num_updates"] > 1
+    else global_step % cfg["policy_frequency"] == 0
+  )
+  if do_pol:
+    actions, log_probs, _ = actor.get_actions_and_log_probs(data["obs"])
+    qnet_params = {name: param.detach() for name, param in qnet.named_parameters()}
+    q_outputs = torch.func.functional_call(qnet, qnet_params, (data["obs"], actions))
+    q_values = qnet.get_value(F_.softmax(q_outputs, dim=-1))
+    actor_loss = (log_alpha.exp().detach() * log_probs - q_values.mean(dim=0)).mean()
+    actor_opt.zero_grad(set_to_none=True)
+    actor_loss.backward()
+    actor_opt.step()
+  with torch.no_grad():
+    src_ps = [p.data for p in qnet.parameters()]
+    tgt_ps = [p.data for p in qnet_target.parameters()]
+    torch._foreach_mul_(tgt_ps, 1.0 - cfg["tau"])
+    torch._foreach_add_(tgt_ps, src_ps, alpha=cfg["tau"])
+
+
+def _fast_batch(gen: torch.Generator, n_obs: int, n_act: int, batch: int) -> dict:
+  return {
+    "obs": torch.randn(batch, n_obs, generator=gen),
+    "next_obs": torch.randn(batch, n_obs, generator=gen),
+    "actions": torch.rand(batch, n_act, generator=gen) * 2 - 1,
+    "rewards": torch.randn(batch, generator=gen),
+    "bootstrap": (torch.rand(batch, generator=gen) > 0.2).float(),
+    "discount": torch.full((batch,), 0.97),
+  }
+
+
+@pytest.mark.parametrize("which", ["fasttd3", "holosoma"])
+def test_c51_projection_matches_reference(which: str):
+  from walking_leap.mf.nets import c51_projection
+
+  torch.manual_seed(0)
+  n_obs, n_act, atoms, v_min, v_max, batch = 7, 3, 101, -10.0, 10.0, 64
+  if which == "fasttd3":
+    qnet = ref_fasttd3().DistributionalQNetwork(
+      n_obs, n_act, atoms, v_min, v_max, 32, "", 64, 8
+    )
+  else:
+    qnet = ref_fastsac().DistributionalQNetwork(n_obs, n_act, atoms, v_min, v_max, 32)
+  support = torch.linspace(v_min, v_max, atoms)
+  obs, act = torch.randn(batch, n_obs), torch.randn(batch, n_act)
+  rewards = torch.randn(batch) * 6.0  # some beyond the support: clipped
+  bootstrap = (torch.rand(batch) > 0.3).float()
+  rewards[:8], bootstrap[:8] = 0.0, 0.0  # targets exactly on an atom (l == u)
+  rewards[8:12], bootstrap[8:12] = -50.0, 0.0  # on the lowest atom (l == u == 0)
+  discount = torch.full((batch,), 0.97)
+  with torch.no_grad():
+    theirs = qnet.projection(obs, act, rewards, bootstrap, discount, support, CPU)
+    probs = torch.softmax(qnet(obs, act), dim=1)
+    mine = c51_projection(probs, rewards, bootstrap, discount, support, v_min, v_max)
+  torch.testing.assert_close(mine, theirs, rtol=0, atol=ATOL)
+  torch.testing.assert_close(mine.sum(1), torch.ones(batch), rtol=0, atol=1e-5)
+
+
+def test_scaled_squashed_sample_matches_holosoma():
+  from walking_leap.mf.nets import scaled_squashed_sample
+
+  torch.manual_seed(0)
+  n_obs, n_act = 9, 4
+  index = {"o": {"start": 0, "end": n_obs, "size": n_obs}}
+  scale = torch.tensor([4.0, 3.2, 1.5, 4.0])
+  actor = ref_fastsac().Actor(index, ["o"], n_act, 8, 32, 0.0, -5.0, action_scale=scale)
+  with torch.no_grad():  # non-zero heads (holosoma initializes them to zero)
+    actor.fc_mu[0].weight.normal_(0.0, 0.5)
+    actor.fc_logstd.weight.normal_(0.0, 0.5)
+  obs = torch.randn(32, n_obs)
+  _, mean, log_std = actor(obs)
+  torch.manual_seed(1)
+  a_ref, logp_ref, _ = actor.get_actions_and_log_probs(obs)
+  torch.manual_seed(1)
+  a, logp = scaled_squashed_sample(mean, log_std.exp(), scale)
+  torch.testing.assert_close(a, a_ref, rtol=0, atol=ATOL)
+  torch.testing.assert_close(logp, logp_ref, rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize("num_updates", [1, 2])
+def test_fasttd3_matches_reference(num_updates: int):
+  from walking_leap.mf.offpolicy import fasttd3_update
+
+  torch.manual_seed(0)
+  ref = ref_fasttd3()
+  n_obs, n_act, batch = 11, 4, 32
+  cfg = {
+    "policy_noise": 0.2,  # larger than the repo's 0.001 so that the noise matters
+    "noise_clip": 0.5,
+    "policy_frequency": 2,
+    "num_updates": num_updates,
+    "tau": 0.1,
+  }
+  actor = ref.Actor(n_obs, n_act, 8, 0.01, 32)
+  with torch.no_grad():
+    actor.fc_mu[0].weight.normal_(0.0, 0.3)
+  qnet = ref.Critic(n_obs, n_act, 51, -10.0, 10.0, 32, "", 64, 8)
+  qnet_target = copy.deepcopy(qnet)
+  nets = [actor, qnet, qnet_target]
+  ours = copy.deepcopy(nets)
+  actor_before, critic_before = snapshot(actor), snapshot(qnet)
+
+  def opts(a, q):
+    return (
+      torch.optim.AdamW(a.parameters(), lr=3e-4, weight_decay=0.1),
+      torch.optim.AdamW(q.parameters(), lr=3e-4, weight_decay=0.1),
+    )
+
+  ref_opts, our_opts = opts(actor, qnet), opts(ours[0], ours[1])
+  gen = torch.Generator().manual_seed(2)
+  for step in range(1, 7):
+    data = _fast_batch(gen, n_obs, n_act, batch)
+    i = (step - 1) % num_updates
+    torch.manual_seed(100 + step)
+    ref_fasttd3_step(i, step, actor, qnet, qnet_target, *ref_opts, data, cfg)
+    torch.manual_seed(100 + step)
+    fasttd3_update(
+      i,
+      step,
+      ours[0],
+      ours[1],
+      ours[2],
+      *our_opts,
+      data["obs"],
+      data["obs"],
+      data["actions"],
+      data["next_obs"],
+      data["next_obs"],
+      data["rewards"],
+      data["bootstrap"],
+      data["discount"],
+      torch.ones(n_act),
+      1.0,
+      cfg["tau"],
+      cfg["policy_noise"],
+      cfg["noise_clip"],
+      cfg["policy_frequency"],
+      num_updates,
+    )
+  for name, a, b in zip(("actor", "critic", "target"), nets, ours, strict=True):
+    assert_same_params(b, a, name)
+  assert changed(actor, actor_before) and changed(qnet, critic_before)
+
+
+@pytest.mark.parametrize("num_updates", [1, 4])
+def test_fastsac_matches_reference(num_updates: int):
+  from walking_leap.mf.offpolicy import fastsac_update
+
+  torch.manual_seed(0)
+  ref = ref_fastsac()
+  n_obs, n_act, batch = 11, 4, 32
+  index = {"o": {"start": 0, "end": n_obs, "size": n_obs}}
+  scale = torch.tensor([4.0, 3.2, 1.5, 4.0])
+  cfg = {
+    "policy_frequency": 2,
+    "num_updates": num_updates,
+    "tau": 0.125,
+    "target_entropy": 0.0,
+  }
+  actor = ref.Actor(index, ["o"], n_act, 8, 32, 0.0, -5.0, action_scale=scale)
+  qnet = ref.Critic(index, ["o"], n_act, 51, -20.0, 20.0, 32)
+  qnet_target = copy.deepcopy(qnet)
+  log_alpha = torch.tensor([math.log(0.001)], requires_grad=True)
+  nets = [actor, qnet, qnet_target]
+  ours = copy.deepcopy(nets)
+  our_alpha = log_alpha.detach().clone().requires_grad_(True)
+
+  def opts(a, q, la):
+    kw = {"lr": 3e-4, "betas": (0.9, 0.95)}
+    return (
+      torch.optim.AdamW(a.parameters(), weight_decay=0.001, **kw),
+      torch.optim.AdamW(q.parameters(), weight_decay=0.001, **kw),
+      torch.optim.AdamW([la], **kw),
+    )
+
+  ref_opts = opts(actor, qnet, log_alpha)
+  our_opts = opts(ours[0], ours[1], our_alpha)
+  gen = torch.Generator().manual_seed(2)
+  for step in range(1, 9):
+    data = _fast_batch(gen, n_obs, n_act, batch)
+    data["actions"] = data["actions"] * scale
+    i = (step - 1) % num_updates
+    torch.manual_seed(100 + step)
+    ref_fastsac_step(i, step, actor, qnet, qnet_target, log_alpha, ref_opts, data, cfg)
+    torch.manual_seed(100 + step)
+    fastsac_update(
+      i,
+      step,
+      lambda d=data: ours[0].get_actions_and_log_probs(d["next_obs"])[:2],
+      lambda d=data: ours[0].get_actions_and_log_probs(d["obs"])[:2],
+      ours[1],
+      ours[2],
+      our_alpha,
+      *our_opts,
+      data["obs"],
+      data["actions"],
+      data["next_obs"],
+      data["rewards"],
+      data["bootstrap"],
+      data["discount"],
+      cfg["tau"],
+      cfg["target_entropy"],
+      cfg["policy_frequency"],
+      num_updates,
+    )
+  for name, a, b in zip(("actor", "critic", "target"), nets, ours, strict=True):
+    assert_same_params(b, a, name)
+  torch.testing.assert_close(our_alpha, log_alpha, rtol=0, atol=ATOL)
+  assert log_alpha.item() != math.log(0.001)
+
+
+def test_dist_q_interface():
+  """DistQ: logits [2, B, A], projections that sum to one, values inside the support."""
+  from walking_leap.mf.nets import DistQ
+
+  torch.manual_seed(0)
+  bound = torch.full((16,), 4.0)
+  for kind in ("fasttd3", "fastsac"):
+    q = DistQ(kind, 64, 101, -10.0, 10.0, bound)
+    feats = torch.randn(8, DistQ.IN)
+    action = torch.rand(8, 16) * 8 - 4
+    logits = q(feats, action)
+    assert logits.shape == (2, 8, 101)
+    reward, boot = torch.randn(8) * 0.1, torch.ones(8)
+    proj = q.projection(feats, action, reward, boot, torch.full((8,), 0.97))
+    torch.testing.assert_close(proj.sum(-1), torch.ones(2, 8), rtol=0, atol=1e-5)
+    v = q.get_value(torch.softmax(logits, -1))
+    assert v.shape == (2, 8) and v.abs().max() <= 10.0

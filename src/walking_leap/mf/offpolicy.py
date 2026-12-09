@@ -16,6 +16,18 @@ time, counted from the start of the warm-up as SuperMimic's ``Time/elapsed_min``
 The update rules follow the reference implementations kept in ``third_party/``:
 TD3 = sfujim/TD3 ``TD3.train``; SAC = denisyarats/pytorch_sac ``SACAgent.update``
 (``tests/test_mf.py`` checks both against the originals on the same networks and data).
+
+FastTD3 and FastSAC (``algo`` "fasttd3", "fastsac") are the published recipes for
+massively parallel simulation (younggyoseo/FastTD3; amazon-far/holosoma's fast_sac, the
+"15 minutes" paper): C51 distributional twin critics, large batches, several updates per
+vectorized env step (``collect_steps * num_updates`` per iteration), AdamW, gamma 0.97;
+their values are in ``OffPolicyCfg`` with their source. Kept from the benchmark (fair
+comparison): the task, reward, replay and its clip warm-up, the deployed actor
+(256-128-64, tanh bound) and the evaluation. Not used: AMP and torch.compile (PPO and
+SuperMimic run without them), FastSAC's left-right symmetry (one right hand), FastTD3's
+longer replay (10,240 steps per env; here 500, as every off-policy method). Two fixes
+over TD3 / SAC above: their critics also see the previous action, which the reward's
+action-rate term charges, and FastTD3's exploration noise is relative to the bound.
 """
 
 from __future__ import annotations
@@ -30,6 +42,7 @@ import torch
 import torch.nn.functional as F
 
 from walking_leap.mf.nets import (
+  DistQ,
   GaussianActor,
   SquashedActor,
   TwinQ,
@@ -46,8 +59,10 @@ from walking_leap.wm.trainer import TrainCfg, Trainer
 
 @dataclass
 class OffPolicyCfg(TrainCfg):
-  algo: str = "td3"  # "td3" or "sac"
-  max_minutes: float = 360.0  # 6 H100 hours, the same for every method (Dec 9)
+  algo: str = "td3"  # "td3", "sac", "fasttd3" or "fastsac"
+  max_minutes: float = (
+    240.0  # 4 H100 hours, the same for every method (Dec 9, cut from 6 h)
+  )
   eval_every_min: float = 10.9  # v0 evaluated every 1000 of its 20,000 iterations
   batch: int = 16384
   updates_per_iter: int = (
@@ -67,6 +82,43 @@ class OffPolicyCfg(TrainCfg):
   alpha_lr: float = 1e-4
   critic_target_update_frequency: int = 2
   actor_update_frequency: int = 1
+  # FastTD3: the repo's MuJoCo Playground defaults (third_party/FastTD3/fast_td3/
+  # hyperparams.py: BaseArgs overridden by MuJoCoPlaygroundArgs, which the G1/T1 joystick
+  # locomotion tasks use). Playground rather than IsaacLab: MuJoCo physics and 1-step
+  # returns, as this replay's transitions (IsaacLab's velocity tasks use 8-step returns).
+  # Noises are the repo's, in its [-1, 1] action units; they are scaled by the bound.
+  ftd3_batch: int = 32768  # BaseArgs.batch_size
+  ftd3_num_updates: int = 2  # BaseArgs.num_updates, per vectorized env step
+  ftd3_policy_frequency: int = 2  # BaseArgs.policy_frequency
+  ftd3_gamma: float = 0.97  # MuJoCoPlaygroundArgs.gamma
+  ftd3_tau: float = 0.1  # BaseArgs.tau
+  ftd3_lr: float = 3e-4  # BaseArgs.{actor,critic}_learning_rate (= *_end: no decay)
+  ftd3_weight_decay: float = 0.1  # BaseArgs.weight_decay (AdamW, default betas)
+  ftd3_policy_noise: float = 0.001  # BaseArgs.policy_noise (target smoothing)
+  ftd3_noise_clip: float = 0.5  # BaseArgs.noise_clip
+  ftd3_std_min: float = 0.001  # BaseArgs.std_min: per-env exploration std, U(min, max)
+  ftd3_std_max: float = 0.4  # BaseArgs.std_max, resampled when the episode ends
+  ftd3_num_atoms: int = 101  # BaseArgs.num_atoms
+  ftd3_v_min: float = -10.0  # MuJoCoPlaygroundArgs.v_min (returns here: about -5..5)
+  ftd3_v_max: float = 10.0  # MuJoCoPlaygroundArgs.v_max
+  ftd3_critic_hidden: int = 1024  # BaseArgs.critic_hidden_dim: 1024-512-256, ReLU
+  # FastSAC: holosoma's fast_sac preset (third_party/holosoma/src/holosoma/holosoma/
+  # config_values/algo.py) and agent (agents/fast_sac/fast_sac_agent.py).
+  fsac_batch: int = 8192  # batch_size
+  fsac_num_updates: int = 8  # num_updates, per vectorized env step
+  fsac_policy_frequency: int = 4  # policy_frequency
+  fsac_gamma: float = 0.97  # gamma
+  fsac_tau: float = 0.125  # tau
+  fsac_lr: float = 3e-4  # actor, critic and alpha learning rates
+  fsac_weight_decay: float = 0.001  # weight_decay (AdamW, betas (0.9, 0.95) in agent)
+  fsac_alpha_init: float = 0.001  # alpha_init, use_autotune True
+  fsac_target_entropy_ratio: float = 0.0  # target entropy = -16 * ratio = 0
+  fsac_log_std_min: float = -5.0  # log_std_min
+  fsac_log_std_max: float = 0.0  # log_std_max (std <= 1 before the tanh)
+  fsac_num_atoms: int = 101  # num_atoms
+  fsac_v_min: float = -20.0  # v_min (returns here: about -5..5)
+  fsac_v_max: float = 20.0  # v_max
+  fsac_critic_hidden: int = 768  # critic_hidden_dim: 768-384-192, LayerNorm, SiLU
 
 
 class TransitionReplay(Replay):
@@ -142,6 +194,10 @@ class TransitionReplay(Replay):
       "action": action,
       "reward": torch.where(term, torch.zeros_like(reward), reward)[:, None],
       "not_done": (~term).float()[:, None],
+      # The previous actions the reward's action-rate term uses at t and at t+1 (the
+      # FastTD3 / FastSAC critics read them; TD3 and SAC's TwinQ does not).
+      "last0": d["last_action"][env, s0],
+      "last1": d["last_action"][env, s1],
     }
 
 
@@ -256,6 +312,161 @@ def sac_update(
   return out
 
 
+def _actor_step_now(i: int, step: int, num_updates: int, policy_frequency: int) -> bool:
+  """The references' delayed actor update (FastTD3 train.py, holosoma
+  fast_sac_agent.py): with several updates per env step, on the i-th where
+  i % policy_frequency == 1; with one, every policy_frequency-th step."""
+  if num_updates > 1:
+    return i % policy_frequency == 1
+  return step % policy_frequency == 0
+
+
+def _cross_entropy(target: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+  """Per-sample categorical cross-entropy [..., B] of logits [..., B, A]."""
+  return -(target * F.log_softmax(logits, dim=-1)).sum(-1)
+
+
+def fasttd3_update(
+  i: int,
+  step: int,
+  actor,
+  critic,
+  critic_target,
+  actor_opt,
+  critic_opt,
+  obs_actor,
+  obs_critic,
+  action,
+  next_obs_actor,
+  next_obs_critic,
+  reward,
+  bootstrap,
+  discount,
+  action_high,
+  noise_scale,
+  tau: float,
+  policy_noise: float,
+  noise_clip: float,
+  policy_frequency: int,
+  num_updates: int,
+) -> dict[str, float]:
+  """One update of FastTD3 (third_party/FastTD3/fast_td3/train.py ``update_main``,
+  ``update_pol`` and the soft update, ``use_cdq`` True, no AMP): C51 twin critics; the
+  target is the projected next-state distribution of the twin with the lower mean (the
+  next action is the current actor's plus clipped noise; FastTD3 keeps no target
+  actor); the actor ascends the smaller of the two expected values. ``i``: the index
+  within the env step's ``num_updates``; ``step``: a running count. ``reward``,
+  ``bootstrap``, ``discount``: [B]. Noises are in the reference's [-1, 1] units and
+  multiplied by ``noise_scale`` (the bound; 1 on the reference's own networks)."""
+  with torch.no_grad():
+    noise = (torch.randn_like(action) * policy_noise).clamp(-noise_clip, noise_clip)
+    next_action = actor(next_obs_actor) + noise * noise_scale
+    next_action = torch.maximum(torch.minimum(next_action, action_high), -action_high)
+    p1, p2 = critic_target.projection(
+      next_obs_critic, next_action, reward, bootstrap, discount
+    )
+    v1, v2 = critic_target.get_value(p1), critic_target.get_value(p2)
+    target = torch.where((v1 < v2)[:, None], p1, p2)
+  q1, q2 = critic(obs_critic, action)
+  critic_loss = _cross_entropy(target, q1).mean() + _cross_entropy(target, q2).mean()
+  critic_opt.zero_grad(set_to_none=True)
+  critic_loss.backward()
+  critic_opt.step()
+  with torch.no_grad():
+    q_mean = critic.get_value(F.softmax(q1, dim=-1)).mean().item()
+  out = {"Loss/critic": critic_loss.item(), "Q/mean": q_mean}
+  if _actor_step_now(i, step, num_updates, policy_frequency):
+    a1, a2 = critic(obs_critic, actor(obs_actor))
+    value = torch.minimum(
+      critic.get_value(F.softmax(a1, dim=-1)), critic.get_value(F.softmax(a2, dim=-1))
+    )
+    actor_loss = -value.mean()
+    actor_opt.zero_grad(set_to_none=True)
+    actor_loss.backward()
+    actor_opt.step()
+    out["Loss/actor"] = actor_loss.item()
+  soft_update(critic, critic_target, tau)
+  return out
+
+
+def fastsac_update(
+  i: int,
+  step: int,
+  sample_next,
+  sample_now,
+  critic,
+  critic_target,
+  log_alpha,
+  actor_opt,
+  critic_opt,
+  alpha_opt,
+  obs_critic,
+  action,
+  next_obs_critic,
+  reward,
+  bootstrap,
+  discount,
+  tau: float,
+  target_entropy: float,
+  policy_frequency: int,
+  num_updates: int,
+) -> dict[str, float]:
+  """One update of FastSAC (holosoma agents/fast_sac/fast_sac_agent.py ``_update_main``,
+  ``_update_pol`` and the soft update; no AMP, no gradient clipping): each C51 critic
+  learns the projection of its own target twin at the next action, with the entropy
+  bonus folded into the reward (r - discount * bootstrap * alpha * log p'); the
+  temperature steps on every update from the next action's log p; the actor maximizes
+  the mean of the two expected values minus alpha * log p. ``sample_next()`` /
+  ``sample_now()``: (action, log p [B]) at t+1 / t. Tensors [B] as ``fasttd3_update``."""
+  with torch.no_grad():
+    next_action, next_logp = sample_next()
+    next_logp = next_logp.reshape(-1)
+    target = torch.stack(
+      tuple(
+        critic_target.projection(
+          next_obs_critic,
+          next_action,
+          reward - discount * bootstrap * log_alpha.exp() * next_logp,
+          bootstrap,
+          discount,
+        )
+      )
+    )
+  logits = torch.stack(tuple(critic(obs_critic, action)))
+  critic_loss = _cross_entropy(target, logits).mean(dim=1).sum(dim=0)
+  critic_opt.zero_grad(set_to_none=True)
+  critic_loss.backward()
+  critic_opt.step()
+  alpha_opt.zero_grad(set_to_none=True)
+  alpha_loss = (-log_alpha.exp() * (next_logp + target_entropy)).mean()
+  alpha_loss.backward()
+  alpha_opt.step()
+  with torch.no_grad():
+    q_mean = critic.get_value(F.softmax(logits[0], dim=-1)).mean().item()
+  out = {
+    "Loss/critic": critic_loss.item(),
+    "Q/mean": q_mean,
+    "Policy/alpha": log_alpha.exp().item(),
+  }
+  if _actor_step_now(i, step, num_updates, policy_frequency):
+    action_now, logp = sample_now()
+    logp = logp.reshape(-1)
+    # As holosoma: the critic's weights detached, so that the actor's loss leaves the
+    # critic's gradients untouched (only the actions carry the gradient).
+    params = {name: p.detach() for name, p in critic.named_parameters()}
+    q = torch.func.functional_call(critic, params, (obs_critic, action_now))
+    q = torch.stack(tuple(q))
+    value = critic.get_value(F.softmax(q, dim=-1)).mean(dim=0)
+    actor_loss = (log_alpha.exp().detach() * logp - value).mean()
+    actor_opt.zero_grad(set_to_none=True)
+    actor_loss.backward()
+    actor_opt.step()
+    out["Loss/actor"] = actor_loss.item()
+    out["Policy/entropy"] = -logp.mean().item()
+  soft_update(critic, critic_target, tau)
+  return out
+
+
 class OffPolicyTrainer(Trainer):
   """``Trainer`` with its world model and imagined rollouts replaced by TD3 or SAC."""
 
@@ -265,24 +476,68 @@ class OffPolicyTrainer(Trainer):
     super().__init__(cfg, device, run_dir, wandb_run)
     self.replay = TransitionReplay(cfg.num_envs, cfg.buffer_len, device)
     self.bound = action_bound(self.hand, cfg.action_limit).to(device)
-    if cfg.algo == "td3":
+    self.actor_target = None
+    self.noise_scale = None
+    if cfg.algo in ("td3", "sac"):
+      if cfg.algo == "td3":
+        self.actor = SquashedActor(cfg.actor_hidden, self.bound).to(device)
+        lr = cfg.td3_lr
+      else:
+        self.actor = GaussianActor(cfg.actor_hidden, self.bound).to(device)
+        lr = cfg.sac_lr
+      self.q = TwinQ(cfg.q_hidden, self.bound).to(device)
+      self.actor_target = copy.deepcopy(self.actor)
+      self.opt_pi = torch.optim.Adam(self.actor.parameters(), lr=lr)
+      self.opt_q = torch.optim.Adam(self.q.parameters(), lr=lr)
+      self.log_alpha = torch.tensor(
+        float(np.log(cfg.init_temperature)), device=device, requires_grad=True
+      )
+      self.opt_alpha = torch.optim.Adam([self.log_alpha], lr=cfg.alpha_lr)
+      self.target_entropy = -float(st.N_JOINTS)
+    elif cfg.algo == "fasttd3":
+      # The deployed actor stays the benchmark's (256-128-64, tanh bound); only the
+      # learning recipe is FastTD3's.
       self.actor = SquashedActor(cfg.actor_hidden, self.bound).to(device)
-      lr = cfg.td3_lr
-    elif cfg.algo == "sac":
-      self.actor = GaussianActor(cfg.actor_hidden, self.bound).to(device)
-      lr = cfg.sac_lr
+      self.q = DistQ(
+        "fasttd3",
+        cfg.ftd3_critic_hidden,
+        cfg.ftd3_num_atoms,
+        cfg.ftd3_v_min,
+        cfg.ftd3_v_max,
+        self.bound,
+      ).to(device)
+      kw = {"lr": cfg.ftd3_lr, "weight_decay": cfg.ftd3_weight_decay}
+      self.opt_pi = torch.optim.AdamW(self.actor.parameters(), **kw)
+      self.opt_q = torch.optim.AdamW(self.q.parameters(), **kw)
+      self.log_alpha = self.opt_alpha = None
+      self.noise_scale = self._draw_noise_scale(cfg.num_envs)
+    elif cfg.algo == "fastsac":
+      self.actor = GaussianActor(
+        cfg.actor_hidden,
+        self.bound,
+        log_std_bounds=(cfg.fsac_log_std_min, cfg.fsac_log_std_max),
+      ).to(device)
+      self.q = DistQ(
+        "fastsac",
+        cfg.fsac_critic_hidden,
+        cfg.fsac_num_atoms,
+        cfg.fsac_v_min,
+        cfg.fsac_v_max,
+        self.bound,
+      ).to(device)
+      kw = {"lr": cfg.fsac_lr, "betas": (0.9, 0.95)}
+      wd = cfg.fsac_weight_decay
+      self.opt_pi = torch.optim.AdamW(self.actor.parameters(), weight_decay=wd, **kw)
+      self.opt_q = torch.optim.AdamW(self.q.parameters(), weight_decay=wd, **kw)
+      self.log_alpha = torch.tensor(
+        [float(np.log(cfg.fsac_alpha_init))], device=device, requires_grad=True
+      )
+      # holosoma builds this AdamW without weight_decay: PyTorch's default, 0.01.
+      self.opt_alpha = torch.optim.AdamW([self.log_alpha], **kw)
+      self.target_entropy = -float(st.N_JOINTS) * cfg.fsac_target_entropy_ratio
     else:
       raise ValueError(f"unknown algo {cfg.algo}")
-    self.q = TwinQ(cfg.q_hidden, self.bound).to(device)
     self.q_target = copy.deepcopy(self.q)
-    self.actor_target = copy.deepcopy(self.actor)
-    self.opt_pi = torch.optim.Adam(self.actor.parameters(), lr=lr)
-    self.opt_q = torch.optim.Adam(self.q.parameters(), lr=lr)
-    self.log_alpha = torch.tensor(
-      float(np.log(cfg.init_temperature)), device=device, requires_grad=True
-    )
-    self.opt_alpha = torch.optim.Adam([self.log_alpha], lr=cfg.alpha_lr)
-    self.target_entropy = -float(st.N_JOINTS)
     self.grad_steps = 0
     self.env_steps = 0
     # The world model's networks are not used; free their optimizers.
@@ -292,23 +547,43 @@ class OffPolicyTrainer(Trainer):
   # Acting (Trainer.collect calls these).
   ##
 
+  def _draw_noise_scale(self, n: int) -> torch.Tensor:
+    """FastTD3's per-env exploration std (fast_td3.Actor: U(std_min, std_max), in the
+    reference's [-1, 1] action units) [n, 1]."""
+    cfg = self.cfg
+    u = torch.rand(n, 1, device=self.device)
+    return cfg.ftd3_std_min + (cfg.ftd3_std_max - cfg.ftd3_std_min) * u
+
   def _act(self, ring: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     if self.cfg.algo == "sac":
       executed, _ = self.actor.sample(ring)
       return self.actor(ring), executed
+    if self.cfg.algo == "fastsac":
+      executed, _ = self.actor.sample_scaled(ring)
+      return self.actor(ring), executed
     clean = self.actor(ring)
-    noisy = clean + torch.randn_like(clean) * self.cfg.action_noise
+    if self.cfg.algo == "fasttd3":  # relative to the bound, as in [-1, 1] units
+      std = self.noise_scale * self.bound
+    else:
+      std = self.cfg.action_noise
+    noisy = clean + torch.randn_like(clean) * std
     return clean, torch.maximum(torch.minimum(noisy, self.bound), -self.bound)
 
   def _after_step(self, terminated, truncated, broken) -> None:
     self.replay.mark_terminal(terminated)
     self.env_steps += 1
+    if self.noise_scale is not None:  # FastTD3: a new std where an episode ended
+      ended = (terminated | truncated)[:, None]
+      fresh = self._draw_noise_scale(len(ended))
+      self.noise_scale = torch.where(ended, fresh, self.noise_scale)
 
   ##
   # Learning.
   ##
 
   def update(self) -> dict[str, float]:
+    if self.cfg.algo in ("fasttd3", "fastsac"):
+      return self._update_fast()
     cfg = self.cfg
     sums: dict[str, float] = {}
     counts: dict[str, int] = {}
@@ -369,6 +644,82 @@ class OffPolicyTrainer(Trainer):
         counts[k] = counts.get(k, 0) + 1
     return {k: sums[k] / counts[k] for k in sums}
 
+  def _update_fast(self) -> dict[str, float]:
+    """FastTD3 / FastSAC: ``num_updates`` per vectorized env step, so
+    ``collect_steps * num_updates`` per iteration; the delayed actor counts within each
+    env step's block, as in the references."""
+    cfg = self.cfg
+    td3 = cfg.algo == "fasttd3"
+    n = cfg.ftd3_num_updates if td3 else cfg.fsac_num_updates
+    batch = cfg.ftd3_batch if td3 else cfg.fsac_batch
+    gamma = cfg.ftd3_gamma if td3 else cfg.fsac_gamma
+    sums: dict[str, float] = {}
+    counts: dict[str, int] = {}
+    for k in range(cfg.collect_steps * n):
+      b = self.replay.transitions(batch, self)
+      x0 = torch.cat([b["feats0"], b["last0"]], dim=-1)
+      x1 = torch.cat([b["feats1"], b["last1"]], dim=-1)
+      if self.iteration < cfg.freeze_norm_after:
+        self.q.inputs.update(x0)
+      w0, w1 = st.add_noise(b["window0"]), st.add_noise(b["window1"])
+      reward = b["reward"].squeeze(-1)
+      bootstrap = b["not_done"].squeeze(-1)
+      discount = torch.full_like(reward, gamma)
+      self.grad_steps += 1
+      if td3:
+        out = fasttd3_update(
+          k % n,
+          self.grad_steps,
+          self.actor,
+          self.q,
+          self.q_target,
+          self.opt_pi,
+          self.opt_q,
+          w0,
+          x0,
+          b["action"],
+          w1,
+          x1,
+          reward,
+          bootstrap,
+          discount,
+          self.bound,
+          self.bound,
+          cfg.ftd3_tau,
+          cfg.ftd3_policy_noise,
+          cfg.ftd3_noise_clip,
+          cfg.ftd3_policy_frequency,
+          n,
+        )
+      else:
+        out = fastsac_update(
+          k % n,
+          self.grad_steps,
+          lambda w=w1: self.actor.sample_scaled(w),
+          lambda w=w0: self.actor.sample_scaled(w),
+          self.q,
+          self.q_target,
+          self.log_alpha,
+          self.opt_pi,
+          self.opt_q,
+          self.opt_alpha,
+          x0,
+          b["action"],
+          x1,
+          reward,
+          bootstrap,
+          discount,
+          cfg.fsac_tau,
+          self.target_entropy,
+          cfg.fsac_policy_frequency,
+          n,
+        )
+      out["Train/batch_reward"] = reward.mean().item() / self.hand.dt
+      for key, v in out.items():
+        sums[key] = sums.get(key, 0.0) + v
+        counts[key] = counts.get(key, 0) + 1
+    return {key: sums[key] / counts[key] for key in sums}
+
   ##
   # Saving and the loop.
   ##
@@ -380,10 +731,12 @@ class OffPolicyTrainer(Trainer):
         "iteration": self.iteration,
         "cfg": asdict(self.cfg),
         "actor": self.actor.state_dict(),
-        "actor_target": self.actor_target.state_dict(),
+        "actor_target": None
+        if self.actor_target is None
+        else self.actor_target.state_dict(),
         "q": self.q.state_dict(),
         "q_target": self.q_target.state_dict(),
-        "log_alpha": self.log_alpha.detach().cpu(),
+        "log_alpha": None if self.log_alpha is None else self.log_alpha.detach().cpu(),
         "grad_steps": self.grad_steps,
         "env_steps": self.env_steps,
       },
