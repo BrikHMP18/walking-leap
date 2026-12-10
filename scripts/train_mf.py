@@ -26,22 +26,21 @@ from train_wm import add_options, apply_options  # noqa: E402
 
 from walking_leap.mf.offpolicy import OffPolicyCfg, OffPolicyTrainer  # noqa: E402
 from walking_leap.mf.ppo import PPOCfg, PPOTrainer  # noqa: E402
+from walking_leap.mf.vipo import VIPOCfg, VIPOTrainer  # noqa: E402
 
 
 def main() -> None:
   pre = argparse.ArgumentParser(add_help=False)
   pre.add_argument(
-    "--algo", choices=("td3", "sac", "fasttd3", "fastsac", "ppo"), required=True
+    "--algo", choices=("td3", "sac", "fasttd3", "fastsac", "ppo", "vipo"), required=True
   )
   algo = pre.parse_known_args()[0].algo
-  cfg_cls = PPOCfg if algo == "ppo" else OffPolicyCfg
+  cfg_cls = {"ppo": PPOCfg, "vipo": VIPOCfg}.get(algo, OffPolicyCfg)
   parser = argparse.ArgumentParser(
     description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
   )
-  if (
-    algo == "ppo"
-  ):  # OffPolicyCfg has an ``algo`` field, which add_options turns into --algo
-    parser.add_argument("--algo", choices=("ppo",), required=True)
+  if algo in ("ppo", "vipo"):  # OffPolicyCfg has an ``algo`` field, which add_options turns into --algo
+    parser.add_argument("--algo", choices=("ppo", "vipo"), required=True)
   parser.add_argument("--name", default=algo)
   parser.add_argument("--run-dir", default="")
   parser.add_argument("--wandb", action="store_true", help="log metrics to W&B")
@@ -52,7 +51,7 @@ def main() -> None:
   args = parser.parse_args()
   cfg = cfg_cls()
   apply_options(args, cfg)
-  if algo != "ppo":
+  if algo not in ("ppo", "vipo"):
     cfg.algo = algo
   stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
   run_dir = (
@@ -79,7 +78,7 @@ def main() -> None:
       save_code=False,
       id=run_dir.name.replace("/", "_")[-60:],
     )
-  trainer_cls = PPOTrainer if algo == "ppo" else OffPolicyTrainer
+  trainer_cls = {"ppo": PPOTrainer, "vipo": VIPOTrainer}.get(algo, OffPolicyTrainer)
   trainer = trainer_cls(cfg, args.device, run_dir, wandb_run)
   print(f"{algo}: {run_dir}", flush=True)
   trainer.train()
