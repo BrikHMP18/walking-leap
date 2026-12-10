@@ -22,7 +22,7 @@ import numpy as np
 from mjlab.entity import Entity
 from PIL import Image
 from render_media import camera, nominal_data, options
-from render_slide_media import ARROW_RGBA, CLIP, heading, key_arrows
+from render_slide_media import CLIP, heading
 
 from walking_leap import robot
 from walking_leap.clips import CLIPS_DIR, GAIT_KEYS, gait_cycle_periods
@@ -107,6 +107,30 @@ def stretch(clip: str, key: str, cycles: float = 2.0) -> tuple[np.ndarray, int, 
   return qpos, axis, sign
 
 
+# As render_slide_media's arrows in a darker red, a little thicker and further from the
+# hand, so they read at the size of a figure tile.
+ARROW_RGBA = np.array([0.74, 0.20, 0.20, 1.0], dtype=np.float32)
+
+
+def key_arrows(axis: int, sign: int, centre: np.ndarray, yaw: float) -> list:
+  """Red arrows on the floor around the hand: the key's direction (axis 0: forward /
+  back, 1: left / right), or for a turn (axis 2) three arcs around it."""
+  fwd = np.array([math.cos(yaw), math.sin(yaw), 0.0])
+  left = np.array([-math.sin(yaw), math.cos(yaw), 0.0])
+  c = np.array([centre[0], centre[1], 0.004])
+  if axis < 2:
+    u = sign * (fwd if axis == 0 else left)
+    reach = {(0, 1): 0.19, (0, -1): 0.10}.get((axis, sign), 0.13)  # clear of the hand
+    return [(c + reach * u, c + (reach + (0.13 if axis == 0 else 0.10)) * u)]
+  arrows = []
+  for k in range(3):
+    a0 = yaw + 2 * math.pi * k / 3
+    a1 = a0 + sign * math.radians(40)
+    p = [c + 0.19 * np.array([math.cos(a), math.sin(a), 0.0]) for a in (a0, a1)]
+    arrows.append((p[0], p[1]))
+  return arrows
+
+
 def add_connector(scene, kind, width, a, b, rgba) -> None:
   g = scene.geoms[scene.ngeom]
   mujoco.mjv_initGeom(g, kind, np.zeros(3), np.zeros(3), np.zeros(9), rgba)
@@ -154,7 +178,7 @@ def tile(
     for a, b in zip(path[:-1:2], path[2::2], strict=False):
       add_connector(scene, mujoco.mjtGeom.mjGEOM_CAPSULE, 0.0025, a, b, PATH_RGBA)
     for a, b in key_arrows(axis, sign, centre, heading(qpos[0, 3:7])):
-      add_connector(scene, mujoco.mjtGeom.mjGEOM_ARROW, 0.013, a, b, ARROW_RGBA)
+      add_connector(scene, mujoco.mjtGeom.mjGEOM_ARROW, 0.016, a, b, ARROW_RGBA)
     return r.render()
 
 
