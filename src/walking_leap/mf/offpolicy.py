@@ -72,6 +72,15 @@ class OffPolicyCfg(TrainCfg):
   action_limit: float = 4.0  # tanh bound, action units (1 rad); see nets.action_bound
   # TD3 (sfujim/TD3 defaults; noises in action units, exploration = SuperMimic's 0.1).
   td3_lr: float = 3e-4
+  # Not in sfujim/TD3 (0 = off, the benchmark's setting): an actor learning rate of its
+  # own, and a penalty on the actor's pre-tanh output (mean square, times this weight)
+  # that pulls joint targets away from the bound, where the tanh passes no gradient.
+  td3_actor_lr: float = 0.0
+  td3_pre_tanh_penalty: float = 0.0
+  # Not in sfujim/TD3 (0 = off): on the hands that follow the clip, pull the actor
+  # towards the action that asks for the clip's next joints (mean square in units of
+  # the bound, times this weight), as the behaviour-cloning term of TD3+BC.
+  td3_clip_weight: float = 0.0
   tau: float = 0.005
   policy_noise: float = 0.2
   noise_clip: float = 0.5
@@ -265,6 +274,10 @@ class TransitionReplay(Replay):
       # FastTD3 / FastSAC critics read them; TD3 and SAC's TwinQ does not).
       "last0": d["last_action"][env, s0],
       "last1": d["last_action"][env, s1],
+      # The action that asks for the clip's joints at t+1, and which samples follow the
+      # clip (for the optional clip term of the TD3 actor; see OffPolicyCfg).
+      "clip_action": (ref_q - hand.default) / hand.scale,
+      "mimic": mimic[:, None],
     }
 
 
@@ -295,6 +308,10 @@ def td3_update(
   policy_noise: float,
   noise_clip: float,
   policy_freq: int,
+  pre_tanh_penalty: float = 0.0,
+  clip_weight: float = 0.0,
+  clip_action=None,
+  mimic=None,
 ) -> dict[str, float]:
   """One call of sfujim/TD3 ``TD3.train`` (``it`` = its ``total_it`` after the
   increment). The actor reads ``obs_actor``, the critic ``obs_critic``."""
@@ -311,13 +328,24 @@ def td3_update(
   critic_opt.step()
   out = {"Loss/critic": critic_loss.item(), "Q/mean": current_q1.mean().item()}
   if it % policy_freq == 0:
-    actor_loss = -critic.Q1(obs_critic, actor(obs_actor)).mean()
+    pi = actor(obs_actor)
+    actor_loss = -critic.Q1(obs_critic, pi).mean()
+    if pre_tanh_penalty > 0.0:  # not in sfujim/TD3; see OffPolicyCfg
+      u = torch.atanh((pi / max_action).clamp(-1 + 1e-6, 1 - 1e-6))
+      actor_loss = actor_loss + pre_tanh_penalty * (u**2).mean()
+    if clip_weight > 0.0:  # not in sfujim/TD3; see OffPolicyCfg
+      gap = (pi - clip_action.clamp(-max_action, max_action)) / max_action
+      clip_term = (mimic * gap**2).mean()
+      actor_loss = actor_loss + clip_weight * clip_term
+      out["Policy/clip_gap"] = clip_term.item()
     actor_opt.zero_grad()
     actor_loss.backward()
     actor_opt.step()
     soft_update(critic, critic_target, tau)
     soft_update(actor, actor_target, tau)
     out["Loss/actor"] = actor_loss.item()
+    with torch.no_grad():
+      out["Policy/at_bound"] = ((pi.abs() / max_action) > 0.97).float().mean().item()
   return out
 
 
@@ -416,6 +444,10 @@ def fasttd3_update(
   noise_clip: float,
   policy_frequency: int,
   num_updates: int,
+  pre_tanh_penalty: float = 0.0,
+  clip_weight: float = 0.0,
+  clip_action=None,
+  mimic=None,
 ) -> dict[str, float]:
   """One update of FastTD3 (third_party/FastTD3/fast_td3/train.py ``update_main``,
   ``update_pol`` and the soft update, ``use_cdq`` True, no AMP): C51 twin critics; the
@@ -443,11 +475,22 @@ def fasttd3_update(
     q_mean = critic.get_value(F.softmax(q1, dim=-1)).mean().item()
   out = {"Loss/critic": critic_loss.item(), "Q/mean": q_mean}
   if _actor_step_now(i, step, num_updates, policy_frequency):
-    a1, a2 = critic(obs_critic, actor(obs_actor))
+    pi = actor(obs_actor)
+    a1, a2 = critic(obs_critic, pi)
     value = torch.minimum(
       critic.get_value(F.softmax(a1, dim=-1)), critic.get_value(F.softmax(a2, dim=-1))
     )
     actor_loss = -value.mean()
+    if pre_tanh_penalty > 0.0:  # not in FastTD3; see OffPolicyCfg.td3_pre_tanh_penalty
+      u = torch.atanh((pi / action_high).clamp(-1 + 1e-6, 1 - 1e-6))
+      actor_loss = actor_loss + pre_tanh_penalty * (u**2).mean()
+    if clip_weight > 0.0:  # not in FastTD3; see OffPolicyCfg.td3_clip_weight
+      gap = (pi - clip_action.clamp(-action_high, action_high)) / action_high
+      clip_term = (mimic * gap**2).mean()
+      actor_loss = actor_loss + clip_weight * clip_term
+      out["Policy/clip_gap"] = clip_term.item()
+    with torch.no_grad():
+      out["Policy/at_bound"] = ((pi.abs() / action_high) > 0.97).float().mean().item()
     actor_opt.zero_grad(set_to_none=True)
     actor_loss.backward()
     actor_opt.step()
@@ -554,7 +597,8 @@ class OffPolicyTrainer(Trainer):
         lr = cfg.sac_lr
       self.q = TwinQ(cfg.q_hidden, self.bound).to(device)
       self.actor_target = copy.deepcopy(self.actor)
-      self.opt_pi = torch.optim.Adam(self.actor.parameters(), lr=lr)
+      pi_lr = cfg.td3_actor_lr if cfg.algo == "td3" and cfg.td3_actor_lr > 0 else lr
+      self.opt_pi = torch.optim.Adam(self.actor.parameters(), lr=pi_lr)
       self.opt_q = torch.optim.Adam(self.q.parameters(), lr=lr)
       self.log_alpha = torch.tensor(
         float(np.log(cfg.init_temperature)), device=device, requires_grad=True
@@ -682,6 +726,10 @@ class OffPolicyTrainer(Trainer):
           cfg.policy_noise,
           cfg.noise_clip,
           cfg.policy_freq,
+          cfg.td3_pre_tanh_penalty,
+          cfg.td3_clip_weight,
+          b["clip_action"],
+          b["mimic"],
         )
       else:
         out = sac_update(
@@ -761,6 +809,10 @@ class OffPolicyTrainer(Trainer):
           cfg.ftd3_noise_clip,
           cfg.ftd3_policy_frequency,
           n,
+          cfg.td3_pre_tanh_penalty,
+          cfg.td3_clip_weight if "clip_action" in b else 0.0,
+          b.get("clip_action"),
+          b.get("mimic"),
         )
       else:
         out = fastsac_update(
