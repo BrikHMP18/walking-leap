@@ -44,6 +44,9 @@ class TrainCfg:
   action_noise: float = 0.1  # std of the noise on the executed action (action units)
   iterations: int = 20000
   max_minutes: float = 0.0  # also stop after this wall-clock time (0: no limit)
+  # Policy updates per iteration on the same fitted model (1: the paper's loop). Each
+  # update draws new start states from the replay.
+  policy_steps: int = 1
   # World model.
   wm_hidden: tuple[int, ...] = (512, 512, 512)
   wm_lr: float = 2e-4
@@ -536,7 +539,8 @@ class Trainer:
         break
       stats = self.collect(cfg.collect_steps)
       wm = self.fit_world_model()
-      pi = self.improve_policy()
+      for _ in range(cfg.policy_steps):
+        pi = self.improve_policy()
       self.iteration += 1
       if self.iteration % cfg.log_every == 0:
         metrics = {
